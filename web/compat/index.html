@@ -179,7 +179,7 @@
   <section class="tc-card tc-notes" id="method">
     <h2>How this was checked</h2>
     <ul>
-      <li>The most-downloaded models on the Hugging Face Hub, taking each distinct <code>tokenizer.json</code> once (by its file hash). Models without one, and gated models, are left out.</li>
+      <li>The most-downloaded models on the Hugging Face Hub, taking each distinct <code>tokenizer.json</code> once (by its file hash). Models without one, and gated models, are left out.<span id="unlisted-note" hidden> So are the <span data-source="run" data-field="unlisted">—</span> models the Hub would not list on that run.</span></li>
       <li>Each tokenizer encodes 42 texts (everyday text, 15 languages and scripts, Unicode edge cases, stress cases) with special tokens added, then decodes Python's ids with special tokens skipped and clean-up off.</li>
       <li>Python has two references: the <code>tokenizers</code> library reading the file as written, and <code>transformers</code>' AutoTokenizer, which adds model-specific behaviour. A difference counts only when JavaScript differs from both, or from the only one that can load the model. Where the two disagree with each other, JavaScript always sided with one of them.</li>
       <li>Causes are matched from what each side produced and are best guesses. "Final sigma": lowercasing a capital Σ at the end of a word gives ς in JavaScript and σ in Python. "Whitespace": JavaScript treats U+FEFF as whitespace and U+0085 as not. "Byte fallback ignored": characters outside the vocabulary become one unknown token instead of bytes.</li>
@@ -305,6 +305,7 @@
     });
     const r = rows('run')[0];
     document.querySelectorAll('[data-source="run"][data-field]').forEach((n) => { n.textContent = r ? String(r[n.dataset.field]) : '—'; });
+    document.getElementById('unlisted-note').hidden = !(r && r.unlisted > 0);
     const t = document.getElementById('takeaway');
     const causes = rows('by_cause').filter((c) => c.tj4 > 0);
     if (!s || !ok('by_cause')) { t.textContent = '—'; return; }

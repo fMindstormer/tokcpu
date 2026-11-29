@@ -26,9 +26,11 @@ models changed between them: .github/workflows/compat.yml runs both whenever a n
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -353,30 +355,102 @@ def log_now(*a):
     print(*a, flush=True)
 
 
-def hub_models(top: int, cache: Path, log=log_now) -> list[dict]:
-    """The `top` most-downloaded models, each with its tokenizer.json's hash (or why it has none)."""
-    if cache.exists():
-        models = json.loads(cache.read_text())
-        if len(models) >= top:
-            return models[:top]
-    from huggingface_hub import HfApi
-    api = HfApi()
-    models = [{"repo": m.id, "downloads": m.downloads, "likes": m.likes, "pipeline": m.pipeline_tag,
-               "library": m.library_name} for m in api.list_models(sort="downloads", limit=top)]
+LISTED = ("no tokenizer.json", "gated", "not found")   # why a listed model has no tokenizer to check
+
+
+def unlisted(models: list[dict]) -> int:
+    """How many models the Hub would not list ("not listed: ..."; older runs kept its error text instead)."""
+    return sum("tokenizer" not in m and m.get("skip") not in LISTED for m in models)
+
+
+class HubPacer:
+    """Runs Hub API calls from several threads and waits out rate limits for all of them. An HTTP 429 pauses
+    every caller until the window resets, as the Hub's RateLimit header says ("api";r=0;t=55: anonymous
+    callers get 500 API requests in five minutes); a server or network error is tried again shortly."""
+
+    def __init__(self, tries: int = 6, log=log_now, sleep=time.sleep, clock=time.monotonic):
+        self.tries, self.log, self.sleep, self.clock = tries, log, sleep, clock
+        self.until = 0.0
+        self.lock = threading.Lock()
+
+    def wait_for(self, e: Exception, attempt: int) -> tuple[float, str] | None:
+        """Seconds to wait after `e` and why, or None when trying again will not help."""
+        response = getattr(e, "response", None)
+        status = getattr(response, "status_code", None)
+        if status == 429:
+            headers = dict((k.lower(), str(v)) for k, v in (getattr(response, "headers", None) or {}).items())
+            m = re.search(r"\bt\s*=\s*(\d+)", headers.get("ratelimit", ""))
+            if m:
+                return int(m.group(1)) + 1, "rate limit"
+            after = headers.get("retry-after", "")
+            return (int(after) if after.isdigit() else min(300, 15 * 2 ** attempt)), "rate limit"
+        if status in (500, 502, 503, 504):
+            return min(120, 5 * 2 ** attempt), f"HTTP {status}"
+        if status is None and any(w in c.__name__ for c in type(e).__mro__ for w in ("Connection", "Timeout", "Transport")):
+            return min(120, 5 * 2 ** attempt), type(e).__name__
+        return None
+
+    def __call__(self, f):
+        for attempt in range(self.tries):
+            with self.lock:
+                delay = self.until - self.clock()
+            if delay > 0:
+                self.sleep(delay)
+            try:
+                return f()
+            except Exception as e:
+                w = self.wait_for(e, attempt)
+                if w is None or attempt == self.tries - 1:
+                    raise
+                with self.lock:
+                    if self.clock() + w[0] > self.until + 1:   # once per pause, not once per waiting thread
+                        self.log(f"  Hub {w[1]}: waiting {w[0]:.0f}s")
+                    self.until = max(self.until, self.clock() + w[0])
+
+
+def hub_models(top: int, cache: Path, log=log_now, api=None, pace: HubPacer | None = None, workers: int = 8) -> list[dict]:
+    """The `top` most-downloaded models, each with its tokenizer.json's hash, or why it has none: "no
+    tokenizer.json", "gated", "not found", or "not listed: ..." when the Hub kept refusing. A run with the same
+    cache lists those again. The listing's file names settle which models have no tokenizer.json, so only the
+    others cost a request each (about 450 of the top 1,000, inside one anonymous rate-limit window)."""
+    if api is None:
+        from huggingface_hub import HfApi
+        api = HfApi()
+    pace = pace or HubPacer(log=log)
+    models = json.loads(cache.read_text())[:top] if cache.exists() else []
+    if len(models) < top:
+        models = []
+        for m in pace(lambda: list(api.list_models(sort="downloads", limit=top, expand=[
+                "downloads", "likes", "pipeline_tag", "library_name", "siblings"]))):
+            row = {"repo": m.id, "downloads": m.downloads, "likes": m.likes, "pipeline": m.pipeline_tag,
+                   "library": m.library_name}
+            files = getattr(m, "siblings", None)
+            if files is not None and not any(f.rfilename == "tokenizer.json" for f in files):
+                row["skip"] = "no tokenizer.json"
+            models.append(row)
 
     def blob(m):
+        m = {k: v for k, v in m.items() if k not in ("tokenizer", "size", "skip")}
         try:
-            info = {p.path: p for p in api.get_paths_info(m["repo"], ["tokenizer.json"])}
-            p = info.get("tokenizer.json")
-            if p is None:
-                return m | {"skip": "no tokenizer.json"}
-            return m | {"tokenizer": (p.lfs.sha256 if p.lfs else p.blob_id), "size": p.size}
+            info = {p.path: p for p in pace(lambda: api.get_paths_info(m["repo"], ["tokenizer.json"]))}
         except Exception as e:
-            return m | {"skip": "gated" if "gated" in str(e).lower() or "401" in str(e) or "403" in str(e) else str(e)[:80]}
-    with ThreadPoolExecutor(8) as ex:
-        models = list(ex.map(blob, models))
-    cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps(models))
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            if status in (401, 403) or "gated" in str(e).lower():
+                return m | {"skip": "gated"}
+            if status == 404:
+                return m | {"skip": "not found"}
+            return m | {"skip": f"not listed: {f'HTTP {status}' if status else type(e).__name__}"}
+        p = info.get("tokenizer.json")
+        if p is None:
+            return m | {"skip": "no tokenizer.json"}
+        return m | {"tokenizer": (p.lfs.sha256 if p.lfs else p.blob_id), "size": p.size}
+    todo = [i for i, m in enumerate(models) if "tokenizer" not in m and m.get("skip") not in LISTED]
+    if todo:
+        with ThreadPoolExecutor(workers) as ex:
+            for i, m in zip(todo, ex.map(lambda i: blob(models[i]), todo)):
+                models[i] = m
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(json.dumps(models))
     return models
 
 
@@ -398,6 +472,8 @@ def compat(top: int, out: Path, node: str = "node", log=log_now) -> dict:
         log(f"{out} was made with other versions; starting again")
     log(f"{len(models)} models; {sum('tokenizer' in m for m in models)} have a tokenizer.json; "
         f"{len(distinct)} distinct files; {len(results)} already checked")
+    if unlisted(models):
+        log(f"warning: the Hub would not list {unlisted(models)} of the {len(models)} models; the report counts them apart")
 
     def save():
         data = {"generated": time.strftime("%Y-%m-%d"), "versions": v,
@@ -500,7 +576,8 @@ def tables(data: dict) -> dict[str, list[dict]]:
     return {"models": models, "differences": diffs,
             "texts": [{"text": k, "group": v["group"], "content": v["text"]} for k, v in texts.items()],
             "run": [{"generated": data["generated"], "runtimes": ", ".join(ver["runtimes"]),
-                     **{k: ver.get(k) for k in ("node", "v8", "transformers", "tokenizers")}}]}
+                     **{k: ver.get(k) for k in ("node", "v8", "transformers", "tokenizers")},
+                     "listed": len(data["models"]), "unlisted": unlisted(data["models"]) if js else 0}]}
 
 
 def summary(data: dict, previous: dict | None = None, most: int = 15) -> str:
@@ -511,8 +588,10 @@ def summary(data: dict, previous: dict | None = None, most: int = 15) -> str:
     listed = data["models"]
     which = (f"Of the top {len(listed)} GGUF repos, {sum('tokenizer' in m for m in listed)} name a base model"
              if data.get("kind") == "gguf" else
-             f"Of the top {len(listed)} models, {sum('tokenizer' in m for m in listed)} have a tokenizer.json "
-             f"({len(data['tokenizers'])} distinct files)")
+             f"Of the top {len(listed)} models, "
+             + (f"{unlisted(listed)} could not be listed (the Hub kept refusing); of the other "
+                f"{len(listed) - unlisted(listed)}, " if unlisted(listed) else "")
+             + f"{sum('tokenizer' in m for m in listed)} have a tokenizer.json ({len(data['tokenizers'])} distinct files)")
     out = [f"# Tokenizer compatibility, {data['generated']}", "",
            f"`transformers` {v['transformers']} and `tokenizers` {v['tokenizers']} in Python against "
            + ", ".join(f"`{rt}`" for rt in v["runtimes"]) + (f" on Node {v['node']}" if v.get("node") else "")

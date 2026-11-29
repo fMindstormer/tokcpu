@@ -338,6 +338,65 @@ def test_compat_finds_final_sigma(tmp_path):
     assert compat.summary(before, data).count("1 now match:") == 3
 
 
+def test_hub_models_waits_out_rate_limits(tmp_path):
+    """The listing waits out the Hub's rate limit instead of recording the rest of the models as skipped,
+    keeps gated models and missing files apart from models the Hub would not list, lists those again on the
+    next run (old runs saved the Hub's error text), and the report counts them apart."""
+    from types import SimpleNamespace
+    from tokcpu import compat
+
+    class Refused(Exception):
+        def __init__(self, status, headers=None):
+            super().__init__(f"HTTP {status}")
+            self.response = SimpleNamespace(status_code=status, headers=headers or {})
+
+    class Hub:
+        def __init__(self, refuse=()):
+            self.calls, self.refuse = [], set(refuse)
+
+        def list_models(self, sort, limit, expand):
+            return [SimpleNamespace(id=f"org/m{i}", downloads=100 - i, likes=0, pipeline_tag=None, library_name=None,
+                                    siblings=[SimpleNamespace(rfilename=f) for f in ["config.json"] + ["tokenizer.json"] * (i != 4)])
+                    for i in range(limit)]
+
+        def get_paths_info(self, repo, paths):
+            self.calls.append(repo)
+            if len(self.calls) in self.refuse:
+                raise Refused(429, {"RateLimit": '"api";r=0;t=55', "RateLimit-Policy": '"fixed window";"api";q=500;w=300'})
+            i = int(repo.removeprefix("org/m"))
+            if i == 3:
+                raise Refused(403)   # gated
+            assert i != 4, "the listing's file names already say m4 has no tokenizer.json"
+            if i == 5:
+                raise Refused(503)   # never gets better
+            return [SimpleNamespace(path="tokenizer.json", lfs=None, blob_id=f"blob{i % 2}", size=10)]
+
+    now, logs = [0.0], []
+    pace = compat.HubPacer(log=logs.append, sleep=lambda t: now.__setitem__(0, now[0] + t), clock=lambda: now[0])
+    cache = tmp_path / "models.json"
+    hub = Hub(refuse={2, 3, 4})   # the second to fourth requests hit the limit
+    models = compat.hub_models(8, cache, api=hub, pace=pace, workers=1)
+    assert [m.get("skip") for m in models] == [None, None, None, "gated", "no tokenizer.json", "not listed: HTTP 503", None, None]
+    assert [m.get("tokenizer") for m in models if "tokenizer" in m] == ["blob0", "blob1", "blob0", "blob0", "blob1"]
+    assert hub.calls[:5] == ["org/m0"] + ["org/m1"] * 4 and hub.calls.count("org/m5") == pace.tries
+    assert "org/m4" not in hub.calls
+    assert now[0] >= 3 * 56 and any("rate limit: waiting 56s" in line for line in logs)
+
+    cached = json.loads(cache.read_text())   # as an older run saved a refusal
+    cached[6] = {k: v for k, v in cached[6].items() if k not in ("tokenizer", "size")} | {"skip": "(Request ID: Root=1-6b07033d"}
+    cache.write_text(json.dumps(cached))
+    hub = Hub()
+    again = compat.hub_models(8, cache, api=hub, pace=pace, workers=1)
+    assert set(hub.calls) == {"org/m5", "org/m6"} and again[6]["tokenizer"] == "blob0"
+    assert compat.unlisted(cached) == 2 and compat.unlisted(again) == 1
+
+    data = {"generated": "2026-11-28", "texts": {}, "models": again, "tokenizers": {},
+            "versions": {"transformers": "5", "tokenizers": "0.23", "node": "v22", "json_parse_bug": False, "runtimes": []}}
+    assert ("Of the top 8 models, 1 could not be listed (the Hub kept refusing); of the other 7, "
+            "5 have a tokenizer.json (0 distinct files)") in compat.summary(data)
+    assert compat.tables(data)["run"][0]["unlisted"] == 1
+
+
 def test_gguf_header_is_cut_before_the_tensors():
     """`gguf` keeps a GGUF's header with no tensors, reading only as far as its keys and values go."""
     from tokcpu.gguf import read_header
