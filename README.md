@@ -52,10 +52,15 @@ changing only tokenizer IDs changed mBERT’s top-1 retrieval accuracy from 23.3
   are pinned in [`tokcpu/effect.py`](tokcpu/effect.py).
 - **Uncertain provenance:** which lowercasing mBERT was trained with is not known. Google's original
   BERT tokenizer gives ς on Python 3 but σ on Python 2, and it ran on both.
-- **Reach:** 84 of the 500 most-downloaded Hub models that have a `tokenizer.json` differ this way
+- **Reach:** 73 of the 444 models checked from the Hub's top 1,000 on 2026-11-29 differ this way
   (BERT-style models such as `bert-base-uncased`, all-MiniLM, BGE, E5, and CLIP). The other differences
   are on the [dashboard](https://fmindstormer.github.io/tokcpu/compat/), and the full experiment is
   under [Does a disagreement change what the model does?](#does-a-disagreement-change-what-the-model-does)
+- **Changing:** tokenizers.js, which transformers.js 4 builds on, has merged a change that lowercases Σ
+  to σ like the Rust library ([tokenizers.js#56](https://github.com/huggingface/tokenizers.js/pull/56),
+  2026-11-25), but 0.2.0 is still its latest release. Once the change ships, tokenizers.js should give
+  Python's ids, so the two will agree on the side that retrieves worse in this experiment. transformers.js
+  3.x has its own tokenizer code, which the change does not touch.
 
 **Small reproduction** (a minute; mBERT's tokenizer only, 1.7 MB, no model weights; Node 22 or later):
 
@@ -339,27 +344,28 @@ spaces). A difference counts only if JavaScript differs from both, or from the o
 model; where they disagree with each other, JavaScript always sides with one of them.
 
 `python -m tokcpu compat --top 1000` does this for the most-downloaded models, once per distinct
-`tokenizer.json`. In October 2026, on Node 22 against `transformers` 5.20 and `tokenizers` 0.23, 500 of
-the top 1,000 models had a tokenizer.json (220 distinct files). In transformers.js 4.3.1 and
-tokenizers.js 0.2.0, 375 of the 500 matched Python on every text; transformers.js 3.7.6 matched on 362.
-Weighted by downloads, the share that matched everywhere was 48%, because the popular BERT-style models
-differ on one rare character:
+`tokenizer.json`. On 2026-11-29, on Node 22 against `transformers` 5.24 and `tokenizers` 0.23, 444 of the
+top 1,000 models had a tokenizer.json (202 distinct files), not counting 14 gated ones. In transformers.js
+4.3.2 and tokenizers.js 0.2.0, 328 of the 444 matched Python on every text; transformers.js 3.8.1 matched
+on 323. Weighted by downloads, the share that matched everywhere was 51%, because the popular BERT-style
+models differ on one rare character. For 62 models, with 35% of the downloads, it is the only difference:
 
 | Cause | Models (transformers.js 4) | What happens |
 |---|---|---|
-| Final sigma | 84 | Lowercasing a capital Σ at the end of a word gives ς in JavaScript (`toLowerCase` is context-sensitive) and σ in Python. 69 BERT-style WordPiece models (`bert-base-uncased`, `all-MiniLM-L6-v2`, the BGE and E5 families) and 15 CLIP models |
-| Whitespace (A above) | 44 | U+FEFF and U+0085 |
-| Other | 8 | Arabic-Indic digits in a ByteLevel split, runs of spaces in Metaspace, a zero-width joiner in a Precompiled normalizer |
-| Byte fallback ignored | 3 | A Unigram model's `byte_fallback` is not applied, so characters outside the vocab become `<unk>` ([tokenizers.js#26](https://github.com/huggingface/tokenizers.js/issues/26)); SigLIP and ruri-v3 lose German, Chinese and emoji this way |
+| Final sigma | 73 | Lowercasing a capital Σ at the end of a word gives ς in JavaScript (`toLowerCase` is context-sensitive) and σ in Python. 62 BERT-style WordPiece models (`bert-base-uncased`, `all-MiniLM-L6-v2`, the BGE and E5 families) and 11 CLIP models. tokenizers.js has merged a change to σ ([#56](https://github.com/huggingface/tokenizers.js/pull/56)), not yet released |
+| Whitespace (A above) | 41 | U+FEFF and U+0085 |
+| Other | 8 | Arabic-Indic digits in a ByteLevel split, runs of spaces in Metaspace, a zero-width joiner in a Precompiled normalizer, and others |
+| Byte fallback ignored | 5 | A Unigram model's `byte_fallback` is not applied, so characters outside the vocab become `<unk>` ([tokenizers.js#26](https://github.com/huggingface/tokenizers.js/issues/26)); SigLIP and ruri-v3 lose German, Chinese and emoji this way |
 | Throws | 3 | Decoding an empty list of ids throws instead of returning "" |
+| Cannot load | 1 | An `Nmt` normalizer, which none of the JavaScript runtimes implements |
 
-On everyday text, only those three byte-fallback models and five others differ. transformers.js 3.7.6
+On everyday text, only those five byte-fallback models and four others differ. transformers.js 3.7.6
 also drops the leading `▁` of Metaspace tokenizers with `prepend_scheme: "first"` (11 models). 4.x fixed
 this, and so did 3.8.1: in the [2026-11-20 run](https://github.com/fMindstormer/tokcpu/blob/4fd2713/README.md),
 the cause is gone and Mistral-7B-Instruct v0.2 and v0.3 now match.
 
 The results are on a [dashboard](https://fmindstormer.github.io/tokcpu/compat/), and `--out` keeps them
-as JSON. The run takes about an hour, mostly waiting on the Hub's rate limit, and resumes where it stopped.
+as JSON. The run takes about ten minutes and resumes where it stopped.
 
 **Your own tokenizer.** Before you ship a tokenizer to the browser, check it (after `cd fuzz && npm
 install`, on Node 22):
@@ -506,7 +512,9 @@ retrieves better with transformers.js's ids, and this is not an accident:
 
 Here, the reference implementation is the one that hurts the model, and it is also the one that departs
 from the code BERT was released with. Google's code also ran on Python 2, where lowercasing gives σ, so
-the code alone cannot say which the models were trained on.
+the code alone cannot say which the models were trained on. tokenizers.js has since moved to the
+reference's σ ([tokenizers.js#56](https://github.com/huggingface/tokenizers.js/pull/56), merged
+2026-11-25, not yet released).
 
 The experiment needs `pip install torch matplotlib pyarrow`. It takes about 15 minutes on a laptop CPU and
 writes [`effect/summary.md`](effect/summary.md) and the figure. The paired dataset,
