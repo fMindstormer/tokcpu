@@ -1,12 +1,12 @@
-# Tokenizer compatibility, 2026-12-07
+# Tokenizer compatibility, 2026-12-11
 
-`transformers` 5.27.0 and `tokenizers` 0.23.3 in Python against `transformers.js@3.8.1`, `transformers.js@4.3.2`, `@huggingface/tokenizers@0.2.0` on Node v22.23.5. Of the top 1000 models, 426 have a tokenizer.json (193 distinct files); 426 were checked on 42 texts.
+`transformers` 5.27.1 and `tokenizers` 0.23.3 in Python against `transformers.js@3.8.1`, `transformers.js@4.3.2`, `@huggingface/tokenizers@0.2.0` on Node v22.23.5. Of the top 1000 models, 420 have a tokenizer.json (193 distinct files); 420 were checked on 42 texts.
 
 | Runtime | Same | Differs | Cannot load | Same, by downloads |
 |---|---|---|---|---|
-| transformers.js@3.8.1 | 309 | 116 | 1 | 51.0% |
-| transformers.js@4.3.2 | 313 | 112 | 1 | 51.1% |
-| @huggingface/tokenizers@0.2.0 | 313 | 112 | 1 | 51.1% |
+| transformers.js@3.8.1 | 304 | 115 | 1 | 50.6% |
+| transformers.js@4.3.2 | 307 | 112 | 1 | 50.7% |
+| @huggingface/tokenizers@0.2.0 | 307 | 112 | 1 | 50.7% |
 
 Models affected, by cause:
 
@@ -14,14 +14,14 @@ Models affected, by cause:
 |---|---|---|---|
 | byte fallback ignored | 5 | 5 | 5 |
 | cannot load | 1 | 1 | 1 |
-| final sigma (toLowerCase) | 69 | 69 | 69 |
-| other | 13 | 9 | 9 |
+| final sigma (toLowerCase) | 68 | 68 | 68 |
+| other | 12 | 9 | 9 |
 | throws on decode of no ids | 3 | 3 | 3 |
-| whitespace (U+FEFF, U+0085) | 44 | 41 | 41 |
+| whitespace (U+FEFF, U+0085) | 46 | 43 | 43 |
 
-## Since 2026-12-04
+## Since 2026-12-07
 
-Changed: `transformers` 5.26.0 → 5.27.0. 417 models were checked both times.
+Changed: `transformers` 5.27.0 → 5.27.1. 409 models were checked both times.
 
 **transformers.js@3.8.1**: no change.
 
