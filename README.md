@@ -197,10 +197,9 @@ The universal tokenizer running Hello World (154,137 ticks), best of three runs 
 
 | Library | Ticks a second |
 |---|---:|
-| `tokenizers` 0.23 (Rust, from Python) | 9,200 |
-| `transformers` 5.20 AutoTokenizer | 5,900 |
-| transformers.js 3.7.6 in Node | 11,700 |
-| transformers.js in headless Chromium (the page) | 17,300 |
+| `tokenizers` 0.23 (Rust, from Python) | 25,200 |
+| `transformers` 5.27 AutoTokenizer | 16,700 |
+| transformers.js 4.3.2 in headless Chromium (the page) | 30,200 |
 
 Speed does not depend on the number of rules; it falls slowly as the tape gets longer.
 
