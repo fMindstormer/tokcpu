@@ -338,6 +338,166 @@ def test_compat_finds_final_sigma(tmp_path):
     assert compat.summary(before, data).count("1 now match:") == 3
 
 
+FAKE_BRIDGE = r'''
+import json, os, sys
+name, loaded = sys.argv[1], False
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["op"] == "load":
+        if "crash" in req["dir"]:
+            sys.stderr.write("Tokenizers/BPETokenizer.swift:154: Fatal error: BPETokenizer requires merges\n")
+            os._exit(133)
+        loaded, answer = True, {"runtimes": [name], "errors": {}}
+    elif req["op"] == "encode":
+        if any("boom" in t for t in req["texts"]):
+            sys.stderr.write("Swift/Optional.swift:1: Fatal error: Unexpectedly found nil while unwrapping an Optional value\n")
+            os._exit(133)
+        answer = {name: [[len(t)] for t in req["texts"]]} if loaded else {}
+    elif req["op"] == "decode":
+        if any(666 in ids for ids in req["ids"]):
+            os._exit(133)   # with nothing on stderr
+        answer = {name: ["x" * len(ids) for ids in req["ids"]]} if loaded else {}
+    else:
+        answer = {"runtimes": [name], "os": "test"}
+    print(json.dumps(answer), flush=True)
+'''
+
+
+def test_swift_bridge_survives_crashes(tmp_path):
+    """swift-transformers traps where it fails, which ends the bridge's process: the request is asked again
+    one item at a time in a new process, so only the items that kill it are lost, each as an error, and the
+    tokenizer is loaded again for the next request; a load that kills it is a load error. (A stand-in bridge
+    in Python dies where swift-transformers would; it needs no Swift.)"""
+    import sys
+    from tokcpu import compat
+    exe = tmp_path / "bridge"
+    exe.write_text(f"#!{sys.executable}\n{FAKE_BRIDGE}")
+    exe.chmod(0o755)
+    sw = compat.Swift(exe, "swift-transformers@test")
+    ask = lambda **req: (sw.send(req), sw.receive())[1]
+    try:
+        assert ask(op="load", dir=str(tmp_path)) == {"runtimes": ["swift-transformers@test"], "errors": {}}
+        out = ask(op="encode", texts=["ab", "boom", "abc", "kaboom"])["swift-transformers@test"]
+        assert out[0] == [2] and out[2] == [3]
+        assert out[1] == out[3] == {"error": "crashed: Fatal error: Unexpectedly found nil while unwrapping an Optional value"}
+        assert ask(op="decode", ids=[[1, 2], [666]]) == {"swift-transformers@test": ["xx", {"error": "crashed: exit status 133"}]}
+        assert ask(op="encode", texts=["abcd"]) == {"swift-transformers@test": [[4]]}
+        assert ask(op="load", dir=str(tmp_path / "crash"))["errors"] == {
+            "swift-transformers@test": "crashed: Fatal error: BPETokenizer requires merges"}
+        assert ask(op="encode", texts=["ab"]) == {}
+    finally:
+        sw.close()
+    assert compat._cause("code", {"kind": "encode", "error": out[1]["error"]}) == "crashes on encode"
+
+
+def test_runtimes_answer_as_one(tmp_path):
+    """The JavaScript runtimes and swift-transformers answer `check` as one: their runtimes side by side, Node's
+    version from the JavaScript ones, the OS from swift-transformers' (stand-ins for both)."""
+    import sys
+    from tokcpu import compat
+
+    class JsPart:
+        def send(self, req):
+            self.req = req
+
+        def receive(self):
+            return {"versions": {"node": "v22", "v8": "12", "jsonParseBug": False, "runtimes": ["transformers.js@4"]},
+                    "load": {"runtimes": ["transformers.js@4"], "errors": {}},
+                    "encode": {"transformers.js@4": [[1] for _ in self.req.get("texts", [])]}}[self.req["op"]]
+
+        def close(self):
+            pass
+    exe = tmp_path / "bridge"
+    exe.write_text(f"#!{sys.executable}\n{FAKE_BRIDGE}")
+    exe.chmod(0o755)
+    js = compat.Js(runtimes=())
+    js.parts = [JsPart(), compat.Swift(exe, "swift-transformers@test")]
+    try:
+        assert js.ask(op="versions") == {"node": "v22", "v8": "12", "os": "test", "jsonParseBug": False,
+                                         "runtimes": ["transformers.js@4", "swift-transformers@test"]}
+        assert js.ask(op="load", dir=str(tmp_path)) == {"runtimes": ["transformers.js@4", "swift-transformers@test"], "errors": {}}
+        assert js.ask(op="encode", texts=["abc"]) == {"transformers.js@4": [[1]], "swift-transformers@test": [[3]]}
+    finally:
+        js.close()
+
+
+def test_compat_swift_transformers(tmp_path):
+    """`check --runtimes swift` runs swift-transformers through fuzz/swift's bridge (skipped until it is built).
+    On a lowercasing WordPiece tokenizer it agrees with Python where JavaScript does not (a final Σ lowercases
+    to σ, one character at a time), and differs where its BertNormalizer keeps a control character that
+    Python's removes; and a tokenizer_config.json that names no class it knows (PreTrainedTokenizerFast) makes
+    it build a BPE model from WordPiece data, which traps: a load error, and the bridge goes on."""
+    from tokenizers import decoders, models, normalizers, pre_tokenizers, processors
+    from tokcpu import compat
+    if not compat.SWIFT_BRIDGE.exists():
+        pytest.skip(f"the swift-transformers bridge is not built ({compat.SWIFT_BUILD})")
+    vocab = {w: i for i, w in enumerate(["[UNK]", "[CLS]", "[SEP]", "σοφοσ", "σοφος", "the", "dog", "."])}
+    tok = Tokenizer(models.WordPiece(vocab, unk_token="[UNK]"))
+    tok.normalizer = normalizers.BertNormalizer(lowercase=True)
+    tok.pre_tokenizer = pre_tokenizers.BertPreTokenizer()
+    tok.post_processor = processors.TemplateProcessing(single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 1), ("[SEP]", 2)])
+    tok.decoder = decoders.WordPiece()
+    tok.add_special_tokens(["[UNK]", "[CLS]", "[SEP]"])
+    for name, cls in (("bert", "BertTokenizer"), ("fast", "PreTrainedTokenizerFast")):
+        (tmp_path / name).mkdir()
+        tok.save(str(tmp_path / name / "tokenizer.json"))
+        (tmp_path / name / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": cls, "unk_token": "[UNK]"}))
+    old = compat.TEXTS
+    compat.TEXTS = {"english": ("everyday", "The dog."), "greek": ("languages", "ΣΟΦΟΣ"), "controls": ("unicode", "the dog\x07")}
+    js = compat.Js(runtimes=("swift",))
+    try:
+        bert, fast = compat.check_dir(tmp_path / "bert", js), compat.check_dir(tmp_path / "fast", js)
+        again = compat.check_dir(tmp_path / "bert", js)
+    finally:
+        js.close()
+        compat.TEXTS = old
+    rt = f"swift-transformers@{compat.swift_version()}"
+    assert list(bert["runtimes"]) == [rt] and bert["references"] == {"tokenizers": "ok", "transformers": "ok"}
+    diffs = bert["runtimes"][rt]["differences"]
+    assert set(diffs) == {"controls"} and diffs["controls"]["verdict"] == "both"
+    assert diffs["controls"]["python"] == ["[CLS]", "the", "dog", "[SEP]"] and diffs["controls"]["js"] == ["[CLS]", "the", "[UNK]", "[SEP]"]
+    assert diffs["controls"]["cause"] == "clean_text keeps controls"
+    assert fast["runtimes"][rt] == {"load_error": "crashed: Fatal error: BPETokenizer requires merges"}
+    assert again == bert
+
+
+def test_swift_causes():
+    """swift-transformers' differences get its own cause guesses (notes/swift-transformers.md), and only its
+    differences do: the same tokens from a JavaScript runtime keep JavaScript's rules."""
+    from tokcpu import compat
+    rt, js = "swift-transformers@1.4.0", "transformers.js@4.3.2"
+    unk = (["[CLS]", "bell", "tab"], ["[CLS]", "[UNK]", "tab"], 1)
+    assert compat.cause("controls", *unk, rt) == "clean_text keeps controls"
+    assert compat.cause("controls", *unk, js) == "other"
+    assert compat.cause("next-line", ["[CLS]", "first", "lines", "##ec"], ["[CLS]", "first", "line", "second"], 2, rt) \
+        == "clean_text keeps controls"
+    assert compat.cause("english", *unk, rt) == "other"   # nothing in it for clean_text to drop
+    assert compat.cause("whitespace", ["▁", "▁b", "▁▁", "▁c"], ["▁", "▁b", "▁", "▁"], 2, rt) == "Metaspace split ignored"
+    assert compat.cause("hindi", [], [], 0, rt, "हिदी", "ह ##िद ##ी") == "## kept before a mark"
+    assert compat._cause("hindi", {"kind": "decode", "python": "हिदी", "js": "ह ##िद ##ी"}, True, rt) == "## kept before a mark"
+    assert compat._cause("hindi", {"kind": "decode", "python": "हिदी", "js": "ह ##िद ##ी", "cause": "other"}, True, js) == "other"
+
+
+def test_runtimes_option(monkeypatch, tmp_path):
+    """`--runtimes` names the JavaScript runtimes one by one or as js, and swift; swift is skipped, with the
+    command that builds it, until its bridge is built. Package.resolved holds the version Package.swift pins."""
+    import re
+    from tokcpu import compat
+    assert compat.runtimes("js") == ("tj3", "tj4", "tokenizers")
+    assert compat.runtimes("swift, tj4,js") == ("swift", "tj4", "tj3", "tokenizers")
+    with pytest.raises(ValueError):
+        compat.runtimes("python")
+    monkeypatch.setattr(compat, "SWIFT_BRIDGE", tmp_path / "not-built")
+    said = []
+    assert compat.available(("tj3", "swift"), said.append) == ("tj3",)
+    assert compat.SWIFT_BUILD in said[0]
+    with pytest.raises(SystemExit):
+        compat.available(("swift",), said.append)
+    pin = re.search(r'swift-transformers", exact: "([^"]+)"', (compat.SWIFT / "Package.swift").read_text())
+    assert compat.swift_version() == pin.group(1)
+    assert compat.short(f"swift-transformers@{pin.group(1)}") == "swift_transformers"
+
+
 def test_hub_models_waits_out_rate_limits(tmp_path):
     """The listing waits out the Hub's rate limit instead of recording the rest of the models as skipped,
     keeps gated models and missing files apart from models the Hub would not list, lists those again on the
