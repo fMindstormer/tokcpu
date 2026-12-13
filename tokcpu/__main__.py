@@ -9,6 +9,7 @@
     python -m tokcpu hub USER/tokcpu [--push]      stage (and upload) the Hugging Face Hub repo
     python -m tokcpu fuzz --cases 200              differential fuzzing of tokenizer runtimes
     python -m tokcpu check MODEL [MODEL...]        does a Hub tokenizer (or a local folder) give the same ids in JavaScript?
+    python -m tokcpu check --runtimes js,swift MODEL   ...and in swift-transformers (build fuzz/swift first)
     python -m tokcpu compat --top 1000             ...for the most-downloaded models, as one JSON
     python -m tokcpu report RESULTS [--previous OLD]   that JSON in Markdown, and what changed since OLD
     python -m tokcpu gguf --top 300                does llama.cpp tokenize Hub GGUFs like their base models?
@@ -36,6 +37,9 @@ from .compile import save
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = ("brainfuck", "hello", "4-state-busy-beaver", "binary-counter")     # machines on the web page
+RUNTIMES = ("the runtimes to check, comma-separated: js (the default: tj3, tj4 and tokenizers, that is "
+            "transformers.js 3 and 4 and tokenizers.js) or any of those, and swift (swift-transformers, through "
+            "fuzz/swift's bridge, built with `swift build -c release --package-path fuzz/swift`)")
 
 
 def build(out: Path, web: bool = True) -> None:
@@ -116,13 +120,15 @@ def main(argv=None) -> int:
     f.add_argument("--limit", type=int, default=300, help="most ticks per machine")
     f.add_argument("--out", default=str(ROOT / "build" / "fuzz"))
     f.add_argument("--node", default="node", help="the node binary for the JavaScript runtimes")
-    c = sub.add_parser("check", help="compare a Hub model's tokenizer in Python and in JavaScript")
+    c = sub.add_parser("check", help="compare a Hub model's tokenizer in Python and in JavaScript (or Swift)")
     c.add_argument("repos", nargs="+", help="Hub repos, or folders holding a tokenizer.json")
     c.add_argument("--node", default="node", help="the node binary for the JavaScript runtimes")
+    c.add_argument("--runtimes", default="js", help=RUNTIMES)
     k = sub.add_parser("compat", help="check the most-downloaded models' tokenizers")
     k.add_argument("--top", type=int, default=1000)
     k.add_argument("--out", default=str(ROOT / "build" / "compat" / "results.json"))
     k.add_argument("--node", default="node", help="the node binary for the JavaScript runtimes")
+    k.add_argument("--runtimes", default="js", help=RUNTIMES)
     g = sub.add_parser("gguf", help="compare Hub GGUFs' tokenizers in llama.cpp with their base models'")
     g.add_argument("repos", nargs="*", help="GGUF repos to check and print (default: the --top most downloaded)")
     g.add_argument("--top", type=int, default=300)
@@ -163,12 +169,15 @@ def main(argv=None) -> int:
                 print(" " * (a.gens - g) + row.replace("0", "·").replace("1", "█"))
         print(f"\n{a.gens:,} generations ({2 * a.gens:,} ticks) in {dt:.2f} s", file=sys.stderr)
         return 0
-    if a.cmd == "check":
-        from .compat import check
-        return check(a.repos, a.node)
-    if a.cmd == "compat":
-        from .compat import compat
-        compat(a.top, Path(a.out), a.node)
+    if a.cmd in ("check", "compat"):
+        from . import compat
+        try:
+            names = compat.runtimes(a.runtimes)
+        except ValueError as e:
+            ap.error(str(e))
+        if a.cmd == "check":
+            return compat.check(a.repos, a.node, runtimes=names)
+        compat.compat(a.top, Path(a.out), a.node, runtimes=names)
         return 0
     if a.cmd == "gguf":
         from . import gguf

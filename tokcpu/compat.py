@@ -17,8 +17,14 @@ saves as it goes and, run again with the same versions, picks up where it stoppe
 next to the results). `report` summarises a results file in Markdown and, given an earlier one, says which
 models changed between them: .github/workflows/compat.yml runs both whenever a new release comes out.
 
+`--runtimes` picks what is checked: the three JavaScript runtimes by default, and, with `swift`,
+swift-transformers (the Swift re-implementation MLX Swift uses), through a bridge in fuzz/swift that is
+built once with `swift build -c release --package-path fuzz/swift`. In results, a difference's "js" side
+is whichever runtime it was found in.
+
     python -m tokcpu check openai/clip-vit-base-patch32 BAAI/bge-m3
     python -m tokcpu check path/to/a/folder/with/tokenizer.json
+    python -m tokcpu check --runtimes js,swift google-bert/bert-base-uncased
     python -m tokcpu compat --top 1000 --out build/compat/results.json
     python -m tokcpu report build/compat/results.json --previous old/results.json
 """
@@ -86,20 +92,55 @@ TEXTS = {   # name -> (group, text)
     "repeats": ("stress", "!!!!!!!!!!" * 6 + " " + "\n" * 12 + "ha" * 40),
     "single-space": ("stress", " "),
 }
-class Js:
-    """fuzz/compat.mjs, the JavaScript runtimes, one process each (on Linux, two transformers.js versions'
-    onnxruntime builds cannot share a process), answering as one."""
+JS = ("tj3", "tj4", "tokenizers")   # fuzz/compat.mjs's runtimes, as `--runtimes` names them
+SWIFT = ROOT / "fuzz" / "swift"     # the swift-transformers bridge's package
+SWIFT_BRIDGE = SWIFT / ".build" / "release" / "compat"
+SWIFT_BUILD = "swift build -c release --package-path fuzz/swift"
 
-    def __init__(self, node: str = "node"):
-        self.parts = [Node(node, which) for which in ("tj3", "tj4", "tokenizers")]
+
+def runtimes(spec: str) -> tuple[str, ...]:
+    """`--runtimes`: comma-separated names from JS and "swift", or "js" for all of JS."""
+    out = []
+    for name in (n.strip() for n in spec.split(",")):
+        if name not in (*JS, "js", "swift"):
+            raise ValueError(f"unknown runtime {name!r}: choose from js, {', '.join(JS)}, swift")
+        out += [n for n in (JS if name == "js" else (name,)) if n not in out]
+    return tuple(out)
+
+
+def available(names: tuple[str, ...], log=print) -> tuple[str, ...]:
+    """The runtimes that can run here: swift-transformers only once its bridge is built."""
+    if "swift" in names and not SWIFT_BRIDGE.exists():
+        log(f"swift-transformers: skipped, its bridge is not built; build it with `{SWIFT_BUILD}`")
+        names = tuple(n for n in names if n != "swift")
+    if not names:
+        raise SystemExit("no runtime left to check")
+    return names
+
+
+def swift_version() -> str:
+    """The swift-transformers version fuzz/swift is built on, from its Package.resolved."""
+    pins = json.loads((SWIFT / "Package.resolved").read_text())["pins"]
+    return next(p["state"]["version"] for p in pins if p["identity"] == "swift-transformers")
+
+
+class Js:
+    """The runtimes under test, answering as one: fuzz/compat.mjs's JavaScript runtimes, one process each (on
+    Linux, two transformers.js versions' onnxruntime builds cannot share a process), and swift-transformers
+    when `runtimes` names "swift"."""
+
+    def __init__(self, node: str = "node", runtimes: tuple[str, ...] = JS):
+        self.parts = [Node(node, which) for which in JS if which in runtimes] + ([Swift()] if "swift" in runtimes else [])
 
     def ask(self, **req):
         for p in self.parts:
             p.send(req)
         answers = [p.receive() for p in self.parts]
         if req["op"] == "versions":
-            return answers[0] | {"jsonParseBug": any(a["jsonParseBug"] for a in answers),
-                                 "runtimes": [rt for a in answers for rt in a["runtimes"]]}
+            node = next((a for a in answers if "node" in a), {})
+            return ({"node": node.get("node"), "v8": node.get("v8")} | {k: a[k] for a in answers for k in ("os",) if k in a}
+                    | {"jsonParseBug": any(a.get("jsonParseBug") for a in answers),
+                       "runtimes": [rt for a in answers for rt in a["runtimes"]]})
         if failed := next((a for a in answers if "error" in a), None):
             return failed
         if req["op"] == "load":
@@ -143,13 +184,95 @@ class Node:
         self.err.close()
 
 
+class Swift(Node):
+    """fuzz/swift's bridge on swift-transformers, answering as a fuzz/compat.mjs process does. Where
+    swift-transformers fails it traps rather than throws (it force-unwraps the id of a token its vocabulary
+    lacks, say), and the process dies. It is then started again, the tokenizer loaded again, and the request
+    asked again one item at a time, so only the items that kill it are lost, each as {"error": "crashed: ..."}
+    in place of its answer (JavaScript's throws come back as {"error": ...} too); a load that kills it is a
+    load error."""
+
+    def __init__(self, exe: Path | None = None, name: str | None = None):
+        self.exe, self.name = exe or SWIFT_BRIDGE, name or f"swift-transformers@{swift_version()}"
+        self.dir = self.req = None   # the folder loaded, and the request being answered
+        self.start()
+
+    def start(self):
+        self.err = tempfile.TemporaryFile()
+        self.p = subprocess.Popen([str(self.exe), self.name], text=True, encoding="utf-8",
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+
+    def send(self, req: dict):
+        self.req = req
+        super().send(req)
+
+    def receive(self) -> dict:
+        line = self.p.stdout.readline()
+        if not line:
+            return self.recover()
+        a = json.loads(line)
+        if self.req["op"] == "load":
+            self.dir = None if a.get("errors") else self.req["dir"]
+        return a
+
+    def died(self) -> str:
+        """Why the process ended (its last words on stderr, or its exit status); a new one takes its place."""
+        try:
+            code = self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            code = self.p.wait()
+        self.err.seek(0)
+        said = [x for x in self.err.read().decode(errors="replace").splitlines() if x.strip()]
+        why = next((x for x in reversed(said) if "Fatal error" in x), said[-1] if said else "")
+        why = why[why.find("Fatal error"):] if "Fatal error" in why else why   # without the source path
+        self.close()
+        self.start()
+        return why or (f"signal {-code}" if code < 0 else f"exit status {code}")
+
+    def round_trip(self, req: dict) -> dict | None:
+        """One answer, or None if the process died on the way."""
+        self.send(req)
+        line = self.p.stdout.readline()
+        return json.loads(line) if line else None
+
+    def recover(self) -> dict:
+        req, why = self.req, self.died()
+        if req["op"] == "load":
+            self.dir = None
+            return {"runtimes": [self.name], "errors": {self.name: f"crashed: {why}"[:300]}}
+        if req["op"] not in ("encode", "decode") or self.dir is None:
+            raise RuntimeError(f"the swift-transformers bridge exited: {why}")
+        key = "texts" if req["op"] == "encode" else "ids"
+        out, loaded = [], False
+        for item in req[key]:
+            if not loaded:   # in the process that took the dead one's place
+                if self.round_trip({"op": "load", "dir": self.dir}) is None:
+                    raise RuntimeError(f"the swift-transformers bridge died loading {self.dir} again: {self.died()}")
+                loaded = True
+            a = self.round_trip({**req, key: [item]})
+            if a is None:
+                out.append({"error": f"crashed: {self.died()}"[:300]})
+                loaded = False
+            else:
+                out.append(a.get(self.name, [{"error": "the bridge could not load the tokenizer again"}])[0])
+        if not loaded:   # leave a process with the tokenizer loaded, for the next request
+            self.round_trip({"op": "load", "dir": self.dir})
+        self.req = req
+        return {self.name: out}
+
+
 def first_difference(a: list, b: list) -> int:
     return next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
 
 
-def cause(text_name: str, ref_tokens: list[str], js_tokens: list[str], at: int = 0) -> str:
+def cause(text_name: str, ref_tokens: list[str], js_tokens: list[str], at: int = 0, runtime: str = "",
+          ref_text: str | None = None, got_text: str | None = None) -> str:
     """A best guess at which known difference this is, from what the two sides produced (`at` is the
-    first difference, as an index into both token lists)."""
+    first difference, as an index into both token lists; a decode difference gives the two texts instead).
+    swift-transformers' own rules come first, for it alone."""
+    if runtime.startswith("swift-transformers") and (c := swift_cause(text_name, ref_tokens, js_tokens, at, ref_text, got_text)):
+        return c
     if any(t.startswith("<0x") for t in ref_tokens) and not any(t.startswith("<0x") for t in js_tokens):
         return "byte fallback ignored"
     if text_name in ("byte-order-mark", "byte-order-mark-inside", "next-line"):
@@ -161,6 +284,32 @@ def cause(text_name: str, ref_tokens: list[str], js_tokens: list[str], at: int =
     if text_name == "greek" and any("ς" in t or "Ĥ" in t for t in js_tokens[at:at + 1]):
         return "final sigma (toLowerCase)"
     return "other"
+
+
+def _cleaned(c: str) -> bool:
+    """Would BertNormalizer's clean_text drop this character (NUL, U+FFFD, controls other than \\t \\n \\r, and
+    format, private-use, surrogate and unassigned characters)?"""
+    import unicodedata
+    return c in "\x00\ufffd" or (c not in "\t\n\r" and unicodedata.category(c) in ("Cc", "Cf", "Co", "Cs", "Cn"))
+
+
+def swift_cause(text_name: str, ref_tokens: list[str], got_tokens: list[str], at: int,
+                ref_text: str | None, got_text: str | None) -> str | None:
+    """The known swift-transformers differences, or None (notes/swift-transformers.md has a repro of each)."""
+    if ref_text is not None:   # a decode
+        if "##" in got_text and "##" not in ref_text:   # hasPrefix("##") compares Characters: "#" + a mark is one
+            return "## kept before a mark"
+        return None
+    # BertNormalizer's clean_text keeps what it should drop; WordPiece then makes [UNK] of the word, or splits it
+    # where CharacterSet.whitespaces (U+200B) or ICU's \s (U+0085) sees a space
+    if any(_cleaned(c) for c in TEXTS.get(text_name, ("", ""))[1]) and (
+            "[UNK]" in got_tokens[at:] or any(t.startswith("##") and len(t) > 2 for t in ref_tokens)):
+        return "clean_text keeps controls"
+    # Metaspace with "split": false lets BPE merge across a ▁ (runs of spaces become ▁▁, ▁▁▁): swift-transformers
+    # always splits before each ▁
+    if any(len(t) > 1 and set(t) == {"▁"} for t in ref_tokens[at:at + 1]) and got_tokens[at:at + 1] == ["▁"]:
+        return "Metaspace split ignored"
+    return None
 
 
 VERDICTS = {   # which references a difference is against -> what it says
@@ -220,7 +369,7 @@ def check_dir(d: Path, js: Js) -> dict:
     token = lambda i: raw.id_to_token(i) if raw is not None and isinstance(i, int) else str(i)
     load = js.ask(op="load", dir=str(d.resolve()))
     if "errors" not in load:
-        return out | {"error": f"node could not read it: {load.get('error')}"}
+        return out | {"error": f"the runtimes could not read it: {load.get('error')}"}
     enc = js.ask(op="encode", texts=texts)
     dec = {k: js.ask(op="decode", ids=want[k]) for k in ok}
     for rt in load["runtimes"]:
@@ -239,14 +388,14 @@ def check_dir(d: Path, js: Js) -> dict:
                     a = [token(x) for x in want[k][i][max(0, at - 2):at + 4]]
                     b = [token(x) for x in got[max(0, at - 2):at + 4]]
                     per_ref[k] = {"kind": "encode", "at": at, "python": a, "js": b,
-                                  "cause": cause(name, a, b, min(at, 2))}
+                                  "cause": cause(name, a, b, min(at, 2), rt)}
                 else:
                     g = dec[k][rt][i]
                     if isinstance(g, dict):
                         per_ref[k] = {"kind": "decode", "error": g["error"]}
                     elif g != want_text[k][i]:
                         per_ref[k] = {"kind": "decode", "python": want_text[k][i][:200], "js": g[:200],
-                                      "cause": cause(name, [], [])}
+                                      "cause": cause(name, [], [], 0, rt, want_text[k][i], g)}
             if per_ref:
                 first = per_ref.get("transformers") or per_ref["tokenizers"]
                 diffs[name] = first | {"against": sorted(per_ref),
@@ -301,7 +450,7 @@ def versions(js: Js) -> dict:
     v = js.ask(op="versions")
     return {"transformers": transformers.__version__, "tokenizers": tokenizers.__version__,
             "node": v["node"], "v8": v["v8"],
-            "json_parse_bug": v["jsonParseBug"], "runtimes": v["runtimes"]}
+            "json_parse_bug": v["jsonParseBug"], "runtimes": v["runtimes"]} | ({"swift_os": v["os"]} if "os" in v else {})
 
 
 def warn_v8(v: dict, log=print):
@@ -310,8 +459,8 @@ def warn_v8(v: dict, log=print):
             "tokenizer loaded after another one; differences may be spurious. Use --node with Node 22.")
 
 
-def check(repos: list[str], node: str = "node", log=print) -> int:
-    js = Js(node)
+def check(repos: list[str], node: str = "node", log=print, runtimes: tuple[str, ...] = JS) -> int:
+    js = Js(node, available(runtimes, log))
     warn_v8(versions(js), log)
     bad = 0
     for repo in repos:
@@ -339,14 +488,15 @@ def check(repos: list[str], node: str = "node", log=print) -> int:
             log(f"  {rt}: " + ("same on all texts" if not diffs else
                                f"differs from Python on {real} of {len(TEXTS)} texts"
                                + (f"; the references disagree on {len(diffs) - real} more" if len(diffs) > real else "")))
+            side = "swift" if rt.startswith("swift-transformers") else "js"
             for name, d_ in sorted(diffs.items(), key=lambda x: x[1]["verdict"] != "both"):
                 vs = "vs " + " and ".join(d_["against"])
                 if "error" in d_:
                     log(f"    {name:24s} {d_['kind']} error ({vs}): {d_['error'][:100]}")
                 elif d_["kind"] == "encode":
-                    log(f"    {name:24s} ids differ at token {d_['at']} ({vs}): python {d_['python']} js {d_['js']}  [{d_['cause']}]")
+                    log(f"    {name:24s} ids differ at token {d_['at']} ({vs}): python {d_['python']} {side} {d_['js']}  [{d_['cause']}]")
                 else:
-                    log(f"    {name:24s} decode ({vs}): python {d_['python'][:60]!r} js {d_['js'][:60]!r}")
+                    log(f"    {name:24s} decode ({vs}): python {d_['python'][:60]!r} {side} {d_['js'][:60]!r}  [{d_['cause']}]")
     js.close()
     return 1 if bad else 0
 
@@ -454,14 +604,15 @@ def hub_models(top: int, cache: Path, log=log_now, api=None, pace: HubPacer | No
     return models
 
 
-def compat(top: int, out: Path, node: str = "node", log=log_now) -> dict:
+def compat(top: int, out: Path, node: str = "node", log=log_now, runtimes: tuple[str, ...] = JS) -> dict:
     """Check the `top` most-downloaded models; one test per distinct tokenizer.json."""
+    runtimes = available(runtimes, log)
     models = hub_models(top, out.with_name(out.stem + "-models.json"), log)
     distinct = {}
     for m in models:
         if "tokenizer" in m:
             distinct.setdefault(m["tokenizer"], m["repo"])
-    js = Js(node)
+    js = Js(node, runtimes)
     v = versions(js)
     warn_v8(v, log)
     old = json.loads(out.read_text()) if out.exists() else None
@@ -493,7 +644,7 @@ def compat(top: int, out: Path, node: str = "node", log=log_now) -> dict:
             except Exception as e:   # one odd tokenizer must not end the run
                 results[h] = {"error": f"check failed: {type(e).__name__}: {str(e)[:200]}"}
                 js.close()
-                js = Js(node)
+                js = Js(node, runtimes)
         if (n + 1) % 10 == 0:
             save()
             log(f"  {n + 1} / {len(todo)} checked")
@@ -511,16 +662,20 @@ def short(rt: str) -> str:
     name, version = rt.rsplit("@", 1)
     if name == "transformers.js":
         return f"tj{version.split('.')[0]}"
-    return {"@huggingface/tokenizers": "tokenizers_js", "llama.cpp": "llama_cpp"}.get(name, name)
+    return {"@huggingface/tokenizers": "tokenizers_js", "llama.cpp": "llama_cpp",
+            "swift-transformers": "swift_transformers"}.get(name, name)
 
 
-def _cause(text_name: str, diff: dict, js: bool = True) -> str:
+def _cause(text_name: str, diff: dict, js: bool = True, runtime: str = "") -> str:
     if not js:   # gguf's causes, tested when it ran
         return diff.get("cause") or "other"
     if "error" in diff:
-        return "throws on " + diff["kind"] + ("" if "empty" not in diff["error"] else " of no ids")
+        return ("crashes on " if diff["error"].startswith("crashed") else "throws on ") + diff["kind"] \
+            + ("" if "empty" not in diff["error"] else " of no ids")
     if diff["kind"] == "encode":   # again, so results saved by an older version get today's rules
-        return cause(text_name, diff["python"], diff["js"], min(diff["at"], 2))
+        return cause(text_name, diff["python"], diff["js"], min(diff["at"], 2), runtime)
+    if runtime.startswith("swift-transformers"):
+        return cause(text_name, [], [], 0, runtime, diff["python"], diff["js"])
     return diff.get("cause") or "other"
 
 
@@ -560,14 +715,14 @@ def tables(data: dict) -> dict[str, list[dict]]:
             d = res.get("differences", {})
             real = {k: v for k, v in d.items() if v["verdict"] == "both"}
             row |= {col: "differs" if real else "same", f"{col}_texts": len(real), f"{col}_disputed": len(d) - len(real),
-                    f"{col}_causes": sorted({_cause(k, v, js) for k, v in real.items()})}
-            causes |= {_cause(k, v, js) for k, v in real.items()}
+                    f"{col}_causes": sorted({_cause(k, v, js, rt) for k, v in real.items()})}
+            causes |= {_cause(k, v, js, rt) for k, v in real.items()}
             if m["repo"] == by_hash[m["tokenizer"]][0]["repo"]:   # each tokenizer's differences once
                 for name, v in d.items():
                     diffs.append({"repo": m["repo"], "downloads": sum(x["downloads"] for x in by_hash[m["tokenizer"]]),
                                   "models": len(by_hash[m["tokenizer"]]), "runtime": col, "text": name,
                                   "group": texts[name]["group"], "kind": v["kind"],
-                                  "verdict": v["verdict"], "cause": _cause(name, v, js),
+                                  "verdict": v["verdict"], "cause": _cause(name, v, js, rt),
                                   "python": json.dumps(v.get("python", v.get("error", "")), ensure_ascii=False)[:160],
                                   "js": json.dumps(v.get("js", ""), ensure_ascii=False)[:160]})
         row["causes"] = ", ".join(sorted(causes))
