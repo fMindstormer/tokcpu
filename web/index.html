@@ -363,18 +363,18 @@ while (nxt := <b>tok.decode(tok.encode(tape))</b>) != tape:
       </div>
     </div>
     <div class="facts">
-      <div><b>73 of 444</b>top Hub models with a <code>tokenizer.json</code> differ this way: BERT-style models such as <code>bert-base-uncased</code>, all-MiniLM, BGE and E5, and CLIP</div>
+      <div><b id="sig-count">73 of 444</b>top Hub models with a <code>tokenizer.json</code> differ this way: BERT-style models such as <code>bert-base-uncased</code>, all-MiniLM, BGE and E5, and CLIP</div>
       <div><b>1 in 900</b>questions as written differ: edited prose rarely ends a word in capital Σ</div>
       <div><b>16%</b>of 5,000 Greek web pages differ somewhere, from headlines, menus and names in capitals</div>
     </div>
     <p><b>If you use these models:</b> embed your documents and your queries with the same runtime, or check that the two agree on your text. <code>python -m tokcpu check your/model</code> lists every text on which the JavaScript runtimes differ from Python. Which lowercasing mBERT was trained with is not certain, since Google's code also ran on Python 2, which gives σ; but the browser's version is the one that matches the word written normally.</p>
     <p><b>Changing:</b> tokenizers.js, which transformers.js 4 builds on, has merged a change to σ, like the Rust library (<a href="https://github.com/huggingface/tokenizers.js/pull/56">tokenizers.js#56</a>, 25 November 2026). It is not in a release yet, so the transformers.js 4.3.2 this page runs still gives ς.</p>
-    <p class="small">Tested in October 2026: transformers.js 3.7.6 and 4.3.1 and tokenizers.js 0.2.0 on Node 22, against <code>tokenizers</code> 0.23.3 and <code>transformers</code> 5.20.2. The search experiment used transformers.js 4.3.1's ids, and PyTorch for every embedding. The count of models is from the run of 29 November 2026, with transformers.js 3.8.1 and 4.3.2.</p>
+    <p class="small">Tested in October 2026: transformers.js 3.7.6 and 4.3.1 and tokenizers.js 0.2.0 on Node 22, against <code>tokenizers</code> 0.23.3 and <code>transformers</code> 5.20.2. The search experiment used transformers.js 4.3.1's ids, and PyTorch for every embedding. The count of models is from the run of <span id="sig-when">29 November 2026, with transformers.js 3.8.1 and 4.3.2</span>.</p>
     <div class="links">
       <a href="https://github.com/fMindstormer/tokcpu#does-a-disagreement-change-what-the-model-does">The full experiment and method</a>
       <a href="https://github.com/fMindstormer/tokcpu/blob/main/effect/summary.md">Every number</a>
-      <a href="compat/?q=final%20sigma">The 73 models</a>
-      <a href="compat/">All 444 models and every other difference</a>
+      <a href="compat/?q=final%20sigma">The <span id="sig-n">73</span> models</a>
+      <a href="compat/">All <span id="sig-m">444</span> models and every other difference</a>
     </div>
   </div>
 
@@ -1194,6 +1194,26 @@ $("sig-run").addEventListener("click", async () => {
     $("sig-run").disabled = false;
   }
 });
+
+// The final-sigma count from the dashboard's latest run. If its data cannot be read, the page keeps the
+// figures of 29 November 2026 written above.
+(async () => {
+  try {
+    const get = (name) => fetch(`compat/data/${name}.json`).then((r) => (r.ok ? r.json() : Promise.reject(new Error(r.status))));
+    const [models, [run]] = await Promise.all([get("models"), get("run")]);
+    const tj = run.runtimes.split(", ").filter((rt) => rt.startsWith("transformers.js@")).map((rt) => rt.split("@")[1]);
+    const checked = models.filter((m) => m.checked);
+    if (!tj.length || !checked.length) return;
+    const col = `tj${Math.max(...tj.map((v) => parseInt(v, 10)))}_causes`;   // the newest major, as this page runs
+    const n = checked.filter((m) => (m[col] || []).includes("final sigma (toLowerCase)")).length;
+    const num = (x) => x.toLocaleString("en");
+    const day = new Date(`${run.generated}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+    $("sig-count").textContent = `${num(n)} of ${num(checked.length)}`;
+    $("sig-n").textContent = num(n);
+    $("sig-m").textContent = num(checked.length);
+    $("sig-when").textContent = `${day}, with transformers.js ${tj.join(" and ")}`;
+  } catch {}
+})();
 
 setup();
 $("progbox").hidden = false;
