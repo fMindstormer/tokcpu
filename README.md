@@ -377,7 +377,9 @@ python -m tokcpu check path/to/folder                # or a folder holding token
 
 For each runtime, it lists every text where the ids or the decoded text differ from Python, with the
 tokens around the first difference and a guess at the cause. It exits with 1 when a runtime differs from
-both Python references or cannot load the tokenizer, so it can run in CI.
+both Python references or cannot load the tokenizer, so it can run in CI. `--runtimes swift` (or
+`js,swift`) checks [swift-transformers](#swift-transformers) instead of, or as well as, the JavaScript
+runtimes.
 
 **New releases.** [`.github/workflows/compat.yml`](.github/workflows/compat.yml) checks every day for a
 new release of transformers.js, tokenizers.js, `transformers` or `tokenizers`. When there is one, or the
@@ -385,6 +387,44 @@ last run is four weeks old, it runs the top 1,000 again with the latest of each.
 [`compat-results`](../../tree/compat-results) branch, and its README lists the models that changed since
 the run before. To get the same summary locally, run `python -m tokcpu report results.json --previous
 old.json`.
+
+### swift-transformers
+
+[swift-transformers](https://github.com/huggingface/swift-transformers) is Hugging Face's Swift
+re-implementation of tokenizer.json; its `Tokenizers` module is what MLX Swift uses on Apple devices.
+`--runtimes swift` adds it to `check` and `compat` (`--runtimes js,swift` runs all four), through a small
+bridge in `fuzz/swift` pinned to swift-transformers 1.4.0. It needs Swift 5.9 or later on macOS 13 or later:
+
+```
+swift build -c release --package-path fuzz/swift     # the first build fetches about 65 MB, about 7 CPU-minutes
+python -m tokcpu check --runtimes swift google-bert/bert-base-uncased
+```
+
+On 2026-12-12, 53 of the 100 most-downloaded models had a tokenizer.json (38 distinct files). Against the
+JavaScript runtimes' results for the same models in the 2026-12-11 run:
+
+| Runtime | Same | Differs | Cannot load | Same, by downloads |
+|---|---|---|---|---|
+| swift-transformers 1.4.0 | 34 | 10 | 9 | 42% |
+| transformers.js 3.8.1 and 4.3.2, tokenizers.js 0.2.0 | 30 | 23 | 0 | 38% |
+
+swift-transformers differs in other places than the JavaScript runtimes. Where they differ (final sigma,
+U+FEFF, U+0085), it agrees with Python in every model it loads, and every byte-level BPE model it loads,
+Gemma 4 and every Unigram model it loads match Python on all 42 texts. Its own differences:
+
+| Cause | Models | What happens |
+|---|---|---|
+| Cannot load | 9 | It picks its model from the class named in tokenizer_config.json, not from tokenizer.json, so it refuses CLIP, MPNet and Florence-2, and repos that name no class (faster-whisper, chatterbox). A config that names a BPE class over a Unigram tokenizer takes the process down |
+| Controls kept | 10 | Every BERT-style WordPiece model: clean_text keeps the control, format and private-use characters Python deletes, so `bell\x07` becomes `[UNK]` |
+| `##` kept before a mark | 10 | The same models: decoding keeps the `##` of a piece that starts with a vowel sign, so Hindi comes back as `ह ##ि` |
+
+Mistral's tokenizer (v0.3, outside the top 100) differs too: swift-transformers ignores Metaspace's
+`split: false`, so a run of spaces becomes one `▁` per space. One of the nine that cannot load is
+`compat`'s doing: it checks each distinct tokenizer.json once, with the first repo's tokenizer_config.json,
+so roberta-base was loaded with Florence-2's. swift-transformers does its regexes and much of its Unicode
+work in Foundation, so another macOS could answer differently. Every difference, with a repro, is in
+[notes/swift-transformers.md](notes/swift-transformers.md). The two kinds of runtime have not yet run side
+by side on one machine, and CI runs only the JavaScript ones.
 
 ### llama.cpp and GGUF
 
@@ -706,6 +746,8 @@ tokcpu/bos.py         does llama.cpp's extra <bos> change Gemma 4's answers? Res
                       web/ and the dashboard on GitHub Pages
 fuzz/                 the JavaScript runtimes for the fuzzer (runtimes.mjs) and compat (compat.mjs), pinned;
                       llama_tok.c, llama.cpp's tokenizer for gguf
+fuzz/swift/           the swift-transformers bridge for check and compat (a Swift package, pinned)
+notes/                swift-transformers.md: where it differs from Python, by cause, with a repro for each
 tokcpu/__main__.py    build, run, and stage the Hub repo
 tokcpu/release.py     the frozen release bundle
 repro/                run.py, the release's minimal runner; sigma.py and sigma.mjs, the small final-sigma reproduction
