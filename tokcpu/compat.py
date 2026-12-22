@@ -334,18 +334,17 @@ def swift_cause(text_name: str, ref_tokens: list[str], got_tokens: list[str], at
 
 
 def v1_cause(ref_text: str | None, got_text: str | None) -> str:
-    """The known tokenizers 1.x differences from 0.x that models on the Hub have, or "other". All are in decoding
-    (notes/tokenizers-1.0.md has a repro of each)."""
-    import unicodedata
+    """The known tokenizers 1.x differences from 0.23 that models on the Hub have, or "other". All are in
+    decoding (notes/tokenizers-1.0.md)."""
     if ref_text is None:   # an encode
         return "other"
     if got_text.count("<unk>") > ref_text.count("<unk>"):   # the vocabulary lists it twice, one of them special
         return "<unk> not skipped"
     if "\ufffd" in ref_text and "\ufffd" not in got_text:    # 0.x reads an added token's é as a ByteLevel letter
         return "added token's text kept"
-    plain = lambda t: "".join(c for c in unicodedata.normalize("NFD", t.replace("▁", " ")).casefold()
-                              if not (c.isspace() or unicodedata.combining(c)))
-    return "added token normalized" if plain(ref_text) == plain(got_text) else "other"
+    # 0.23 skips a special token by its text, and so misses one that is matched in normalized text (Llama 2's <s>)
+    special = lambda t: len(re.findall(r"<[^<>\s]+>|\[[^\[\]\s]+\]", t))
+    return "special token skipped" if special(ref_text) > special(got_text) else "other"
 
 
 VERDICTS = {   # which references a difference is against -> what it says

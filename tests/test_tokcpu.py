@@ -478,44 +478,70 @@ def test_swift_causes():
     assert compat._cause("hindi", {"kind": "decode", "python": "हिदी", "js": "ह ##िद ##ी", "cause": "other"}, True, js) == "other"
 
 
-def test_compat_tokenizers1(tmp_path):
+def test_compat_tokenizers1(monkeypatch, tmp_path):
     """`check --runtimes tokenizers1` runs tokenizers 1.x through fuzz/tokenizers1's bridge (skipped until its
-    environment is made). It gives 0.x's ids, on JavaScript's final sigma too; it decodes an added token that is
-    matched in normalized text as its normalized form; and it refuses a Split after ByteLevel: a load error,
-    and the bridge goes on."""
-    from tokenizers import AddedToken, models, normalizers, pre_tokenizers
+    environment is made). It gives 0.x's ids and text, on JavaScript's final sigma too, except for the
+    differences in notes/tokenizers-1.0.md, each here in a small tokenizer. It refuses a Split after ByteLevel:
+    a load error, and the bridge goes on. Two cases depend on the 0.x it is compared with: 0.23 began to decode
+    an added token as its normalized text, as 1.x does, and to miss it when skipping special tokens."""
+    import tokenizers
     from tokcpu import compat
     if not compat.V1_PYTHON.exists():
         pytest.skip(f"tokenizers 1.x has no environment ({compat.V1_BUILD})")
-    lower = Tokenizer(models.WordLevel({"[UNK]": 0, "the": 1, "dog": 2, "σοφοσ": 3, "σοφος": 4}, unk_token="[UNK]"))
-    lower.normalizer = normalizers.Lowercase()
-    lower.pre_tokenizer = pre_tokenizers.Whitespace()
-    lower.add_tokens([AddedToken("Hello", normalized=True)])
-    refused = Tokenizer(models.BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
-    refused.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.ByteLevel(), pre_tokenizers.Split("a", "isolated")])
-    for name, tok in (("lower", lower), ("refused", refused)):
-        (tmp_path / name).mkdir()
-        tok.save(str(tmp_path / name / "tokenizer.json"))
-        (tmp_path / name / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
-    old = compat.TEXTS
-    compat.TEXTS = {"english": ("everyday", "The dog"), "greek": ("languages", "ΣΟΦΟΣ"), "added": ("everyday", "the hello")}
-    js = compat.Js(runtimes=("tokenizers1",))
+
+    def spec(vocab, added=(), kind="BPE", model=None, **parts):
+        flags = {"single_word": False, "lstrip": False, "rstrip": False, "normalized": False, "special": False}
+        return {"version": "1.0", "truncation": None, "padding": None, "normalizer": None, "pre_tokenizer": None,
+                "post_processor": None, "decoder": None, **parts, "added_tokens": [flags | a for a in added],
+                "model": {"type": kind, "vocab": vocab, **({"merges": []} if kind == "BPE" else {}), **(model or {})}}
+
+    v022 = tokenizers.__version__.startswith("0.22")
+    lower = {"kind": "WordLevel", "model": {"unk_token": "[UNK]"}, "normalizer": {"type": "Lowercase"},
+             "pre_tokenizer": {"type": "Whitespace"}}
+    chars = {"b": 0, "-": 1, "\n": 2}
+    letters = {c: i for i, c in enumerate(sorted(tokenizers.pre_tokenizers.ByteLevel.alphabet()))}
+    byte_level = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": True}
+    split = {"type": "Split", "pattern": {"String": "a"}, "behavior": "Isolated", "invert": False}
+    bos, text = {"SpecialToken": {"id": "<s>", "type_id": 0}}, {"Sequence": {"id": "A", "type_id": 0}}
+    llama = spec({"<unk>": 0, "<s>": 1, "▁": 2, "a": 3, "▁a": 4}, [{"id": 1, "content": "<s>", "normalized": True, "special": True}],
+                 model={"merges": [["▁", "a"]], "unk_token": "<unk>"},
+                 normalizer={"type": "Sequence", "normalizers": [
+                     {"type": "Prepend", "prepend": "▁"}, {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]},
+                 post_processor={"type": "TemplateProcessing", "single": [bos, text], "pair": [bos, text, bos, {"Sequence": {"id": "B", "type_id": 1}}],
+                                 "special_tokens": {"<s>": {"id": "<s>", "ids": [1], "tokens": ["<s>"]}}},
+                 decoder={"type": "Sequence", "decoders": [{"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+                                                           {"type": "Fuse"}, {"type": "Strip", "content": " ", "start": 1, "stop": 0}]})
+    cases = {   # name -> a tokenizer, a text, and what 1.x does with it
+        "final sigma": (spec({"[UNK]": 0, "the": 1, "σοφοσ": 2, "σοφος": 3}, **lower), "The ΣΟΦΟΣ", None),
+        "Split after ByteLevel": (spec(letters, pre_tokenizer={"type": "Sequence", "pretokenizers": [byte_level, split]}), "a", "cannot load"),
+        "newlines, rstrip": (spec(chars, [{"id": 3, "content": "\n", "rstrip": True}]), "b\n\n\nb", ("encode", "other")),
+        "overlap, single_word": (spec(chars, [{"id": 3, "content": "--", "single_word": True}]), "b---", ("encode", "other")),
+        "<unk> twice": (spec([["<unk>", 0.0], ["a", -1.0], ["<unk>", -2.0]], [{"id": 0, "content": "<unk>", "special": True}],
+                             kind="Unigram", model={"unk_id": 0}), "aβ", ("decode", "<unk> not skipped")),
+        "é under ByteLevel": (spec(letters, [{"id": 256, "content": "été"}], pre_tokenizer=byte_level, decoder=byte_level),
+                              "a été", ("decode", "added token's text kept")),
+        "Llama 2's <s>": (llama, "a", None if v022 else ("decode", "special token skipped")),
+        "normalized": (spec({"[UNK]": 0, "a": 1}, [{"id": 2, "content": "Hello", "normalized": True}], **lower),
+                       "a hello", ("decode", "other") if v022 else None),
+    }
+    got, js = {}, compat.Js(runtimes=("tokenizers1",))
     try:
-        v = compat.versions(js)
-        first, bad = compat.check_dir(tmp_path / "lower", js), compat.check_dir(tmp_path / "refused", js)
-        again = compat.check_dir(tmp_path / "lower", js)
+        (rt,) = compat.versions(js)["runtimes"]
+        for i, (name, (tok, text, _)) in enumerate(cases.items()):
+            d = tmp_path / str(i)
+            d.mkdir()
+            (d / "tokenizer.json").write_text(json.dumps(tok))
+            (d / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+            monkeypatch.setattr(compat, "TEXTS", {"text": ("everyday", text)})
+            r = compat.check_dir(d, js)
+            assert r["references"]["tokenizers"] == "ok", (name, r)
+            diff = r["runtimes"][rt].get("differences", {}).get("text")
+            got[name] = "cannot load" if "load_error" in r["runtimes"][rt] else diff and (diff["kind"], diff["cause"])
+            assert diff is None or compat.counts(rt, diff), (name, diff)
     finally:
         js.close()
-        compat.TEXTS = old
-    (rt,) = first["runtimes"]
-    assert rt.startswith("tokenizers@1.") and v["runtimes"] == [rt] and compat.short(rt) == "tokenizers_1"
-    assert first["references"] == {"tokenizers": "ok", "transformers": "ok"}
-    diffs = first["runtimes"][rt]["differences"]
-    assert set(diffs) == {"added"} and diffs["added"]["verdict"] == "both"
-    assert {k: diffs["added"][k] for k in ("kind", "python", "js", "cause")} == \
-        {"kind": "decode", "python": "the Hello", "js": "the hello", "cause": "added token normalized"}
-    assert "ByteLevel" in bad["runtimes"][rt]["load_error"]
-    assert again == first
+    assert rt.startswith("tokenizers@1.") and compat.short(rt) == "tokenizers_1"
+    assert got == {name: want for name, (_, _, want) in cases.items()}
 
 
 def test_tokenizers1_causes():
@@ -526,8 +552,8 @@ def test_tokenizers1_causes():
     decoded = lambda ref, got: compat._cause("english", {"kind": "decode", "python": ref, "js": got}, True, rt)
     assert decoded("Bonjour ", "Bonjour <unk>") == "<unk> not skipped"
     assert decoded("Gr\ufffd\ufffde", "Grüße") == "added token's text kept"
-    assert decoded("a ÉTÉ b", "a ete b") == decoded("<s>a", "▁<s> a") == "added token normalized"
-    assert decoded("a b", "a c") == "other"
+    assert decoded("<s> The dog", "The dog") == decoded("[cls] the dog", "the dog") == "special token skipped"
+    assert decoded("a b", "a c") == decoded("a  b", "a b") == "other"
     bom = {"kind": "encode", "at": 0, "python": ["\ufeff", "a"], "js": ["a"]}
     assert compat._cause("byte-order-mark", bom, True, rt) == "other"
     assert compat._cause("byte-order-mark", bom, True, js) == "whitespace (U+FEFF, U+0085)"

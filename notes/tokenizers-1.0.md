@@ -24,7 +24,9 @@ tokenizer.json among the 10,000 most downloaded models: 1,066 files, from 3,554 
 
 ## What was run here
 
-On macOS, 1.0.0 against 0.22.2, the version installed there. 0.23.3 was not run.
+On macOS, 1.0.0 against 0.22.2, the version installed there. 0.23.3 was compared only in CI, on a
+small tokenizer for each of the five rows below about ids or text of special and added tokens
+(`test_compat_tokenizers1`).
 
 - **The machine:** 11 programs and automata went through the same tapes to the same end, Hello World's 154,137
   ticks among them.
@@ -34,13 +36,15 @@ On macOS, 1.0.0 against 0.22.2, the version installed there. 0.23.3 was not run.
   of 64 regexes matches.
 - **77 trained tokenizers** of the kinds the Hub uses (WordPiece, ByteLevel BPE with eight models' regexes,
   Metaspace, Llama 2 and Gemma styles, Unigram, WordLevel, and random added tokens), on 896 texts each. 56 gave
-  the same ids and text on all of them. The other 21 are the added-token rows below and the doubled `<unk>`.
+  the same ids and text on all of them. The other 21 differ in how added tokens match or decode, which 0.23 had
+  already changed in part (below), or have `<unk>` twice.
 
 ## What differs
 
 | Cause | 0.x | 1.0.0 | Upstream |
 |---|---|---|---|
-| Added token matched in normalized text (what `add_tokens` does by default), under a normalizer that changes it | keeps its text | `token_to_id` gives `None`, `id_to_token` and `decode` give the normalized text; `get_vocab` is right | [#2773](https://github.com/huggingface/tokenizers/pull/2773) fixed `get_vocab`; [#2723](https://github.com/huggingface/tokenizers/pull/2723), closed, mentions `token_to_id`; no open issue found |
+| `token_to_id` of an added token matched in normalized text (`add_tokens`' default), under a normalizer that changes it | its id | `None`, though `get_vocab` has it | [#2723](https://github.com/huggingface/tokenizers/pull/2723), closed, mentions it; no open issue found |
+| Special token matched in normalized text (Llama 2's `<s>`), decoded with `skip_special_tokens` | 0.23 leaves it in the text; 0.22 skips it | skipped | no report found |
 | `<unk>` listed twice in the vocabulary, one of them special (CamemBERT) | skipped when decoding | stays in the text | [#2731](https://github.com/huggingface/tokenizers/issues/2731), open |
 | Non-ASCII added token under a ByteLevel decoder | decodes to U+FFFD | decodes to its text | [#2833](https://github.com/huggingface/tokenizers/issues/2833), intended |
 | Whitespace added token with `rstrip`, repeated | one id each | one id for the run | no report found |
@@ -49,8 +53,12 @@ On macOS, 1.0.0 against 0.22.2, the version installed there. 0.23.3 was not run.
 | POSIX classes in a regex, such as `[[:punct:]]` | all of Unicode | ASCII only | known ([#2838](https://github.com/huggingface/tokenizers/pull/2838)); no Hub regex they checked has one |
 | `\X` in a regex | a grapheme | does not load | no report found |
 
-The two rows about how added tokens match hold for 0.23.3 by its source: `find_matches` in
-`added_vocabulary.rs` does what 0.22.2's does.
+The `token_to_id` row is by 0.23.3's source, since CI compares only ids and text. The Unicode and POSIX rows
+were found against 0.22.2, and the linked reports have the same against 0.23. `\X` was tried only against 0.22.2.
+
+One change is 0.23's, not 1.0's: an added token matched in normalized text decodes, and comes out of
+`id_to_token`, as its normalized form ([#1995](https://github.com/huggingface/tokenizers/pull/1995)). So
+`Hello`, added to a lowercasing tokenizer, decodes as `Hello` in 0.22 and as `hello` in 0.23 and 1.0.
 
 ## Repros
 
@@ -69,7 +77,7 @@ def load(vocab, added, normalizer=None, pre=None, kind="BPE", **model):
 
 t = load({"[UNK]": 0, "a": 1}, [{"id": 2, "content": "Hello", "normalized": True}], {"type": "Lowercase"},
          {"type": "Whitespace"}, "WordLevel", unk_token="[UNK]")
-print(t.encode("a Hello").ids, t.token_to_id("Hello"), t.id_to_token(2), t.decode([1, 2]))
+print(t.token_to_id("Hello"))
 
 t = load([["<unk>", 0.0], ["a", -1.0], ["<unk>", -2.0]], [{"id": 0, "content": "<unk>", "special": True}], kind="Unigram", unk_id=0)
 print(repr(t.decode(t.encode("aβ").ids)))
@@ -84,7 +92,7 @@ print(load({"!": 0, "€": 1}, [], pre=punct).encode("!€").ids)
 
 | 0.22.2 | 1.0.0 |
 |---|---|
-| `[1, 2] 2 Hello a Hello` | `[1, 2] None hello a hello` |
+| `2` | `None` |
 | `'a'` | `'a <unk>'` |
 | `[0, 2, 2, 2, 0]` | `[0, 2, 0]` |
 | `[0, 1, 1, 1]` | `[0, 1, 3]` |
