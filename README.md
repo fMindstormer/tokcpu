@@ -56,11 +56,12 @@ changing only tokenizer IDs changed mBERT’s top-1 retrieval accuracy from 23.3
   (BERT-style models such as `bert-base-uncased`, all-MiniLM, BGE, E5, and CLIP). The other differences
   are on the [dashboard](https://fmindstormer.github.io/tokcpu/compat/), and the full experiment is
   under [Does a disagreement change what the model does?](#does-a-disagreement-change-what-the-model-does)
-- **Changing:** tokenizers.js, which transformers.js 4 builds on, has merged a change that lowercases Σ
-  to σ like the Rust library ([tokenizers.js#56](https://github.com/huggingface/tokenizers.js/pull/56),
-  2026-11-25), but 0.2.0 is still its latest release. Once the change ships, tokenizers.js should give
-  Python's ids, so the two will agree on the side that retrieves worse in this experiment. transformers.js
-  3.x has its own tokenizer code, which the change does not touch.
+- **Changing:** tokenizers.js, which transformers.js 4 builds on, lowercases Σ to σ like the Rust library
+  since 0.3.0 ([tokenizers.js#56](https://github.com/huggingface/tokenizers.js/pull/56), released
+  2026-12-22). In [that day's run](https://github.com/fMindstormer/tokcpu/blob/7e26720/README.md), no model
+  differed this way with it, mBERT included. So it now agrees with Python, on the side that retrieves
+  worse in this experiment. transformers.js 4.3.2 still uses tokenizers.js 0.2 and gives ς, and
+  transformers.js 3.x has its own tokenizer code, which the change does not touch.
 
 **Small reproduction** (a minute; mBERT's tokenizer only, 1.7 MB, no model weights; Node 22 or later):
 
@@ -68,7 +69,7 @@ changing only tokenizer IDs changed mBERT’s top-1 retrieval accuracy from 23.3
 cd repro
 pip install -r requirements.txt     # tokenizers 0.23.3, huggingface_hub
 python sigma.py                     # Python's side, at a pinned revision of mBERT's tokenizer
-npm ci && node sigma.mjs            # the same files in JavaScript, with tokenizers.js 0.2.0
+npm ci && node sigma.mjs            # the same files in JavaScript, with tokenizers.js 0.2.0, the last to give ς
 ```
 
 ```
@@ -325,6 +326,8 @@ down (all agree with each other, so these are disagreements with the Rust librar
 | F | The Oniguruma escape `\x{B6}` in a regex fails to load | 3.7.6 (fixed in 4.3.1) |
 
 C, D and E came from probes rather than the fuzzer's own features; adding them as features is next.
+Going by its code, tokenizers.js 0.3.0 (2026-12-22) fixes A to D but not E. The fuzzer still runs 0.2.0
+and has not tested it.
 
 On Node 24 and 25 and in Chrome 139 there is one more, below all of them: V8's `JSON.parse` can misread
 an escaped key, such as a vocab entry `"`, after an earlier parse in the same process, so the token
@@ -351,7 +354,7 @@ models differ on one rare character. For 62 models, with 35% of the downloads, i
 
 | Cause | Models (transformers.js 4) | What happens |
 |---|---|---|
-| Final sigma | 73 | Lowercasing a capital Σ at the end of a word gives ς in JavaScript (`toLowerCase` is context-sensitive) and σ in Python. 62 BERT-style WordPiece models (`bert-base-uncased`, `all-MiniLM-L6-v2`, the BGE and E5 families) and 11 CLIP models. tokenizers.js has merged a change to σ ([#56](https://github.com/huggingface/tokenizers.js/pull/56)), not yet released |
+| Final sigma | 73 | Lowercasing a capital Σ at the end of a word gives ς in JavaScript (`toLowerCase` is context-sensitive) and σ in Python. 62 BERT-style WordPiece models (`bert-base-uncased`, `all-MiniLM-L6-v2`, the BGE and E5 families) and 11 CLIP models. tokenizers.js gives σ since 0.3.0 ([#56](https://github.com/huggingface/tokenizers.js/pull/56)) |
 | Whitespace (A above) | 41 | U+FEFF and U+0085 |
 | Other | 8 | Arabic-Indic digits in a ByteLevel split, runs of spaces in Metaspace, a zero-width joiner in a Precompiled normalizer, and others |
 | Byte fallback ignored | 5 | A Unigram model's `byte_fallback` is not applied, so characters outside the vocab become `<unk>` ([tokenizers.js#26](https://github.com/huggingface/tokenizers.js/issues/26)); SigLIP and ruri-v3 lose German, Chinese and emoji this way |
@@ -362,6 +365,15 @@ On everyday text, only those five byte-fallback models and four others differ. t
 also drops the leading `▁` of Metaspace tokenizers with `prepend_scheme: "first"` (11 models). 4.x fixed
 this, and so did 3.8.1: in the [2026-11-20 run](https://github.com/fMindstormer/tokcpu/blob/4fd2713/README.md),
 the cause is gone and Mistral-7B-Instruct v0.2 and v0.3 now match.
+
+**tokenizers.js 0.3.0**, released on 2026-12-22, fixes most of this. In
+[that day's run](https://github.com/fMindstormer/tokcpu/blob/7e26720/README.md), it matched Python on every
+text for 368 of the 375 models checked, 99% weighted by downloads. transformers.js 4.3.2, which still uses
+tokenizers.js 0.2, matched on 272, or 49%. Final sigma, whitespace and byte fallback no longer show up. Of
+the seven models left, three throw on an empty list of ids, one cannot load, and three differ in other
+ways. One of those is E above in a real model:
+[deepset-mxbai-embed-de-large-v1](https://huggingface.co/mixedbread-ai/deepset-mxbai-embed-de-large-v1)
+writes 250001 as the id of `<mask>`, and JavaScript uses it, though the model has only 178,885 embeddings.
 
 The results are on a [dashboard](https://fmindstormer.github.io/tokcpu/compat/), and `--out` keeps them
 as JSON. The run takes about ten minutes and resumes where it stopped.
@@ -552,8 +564,8 @@ retrieves better with transformers.js's ids, and this is not an accident:
 Here, the reference implementation is the one that hurts the model, and it is also the one that departs
 from the code BERT was released with. Google's code also ran on Python 2, where lowercasing gives σ, so
 the code alone cannot say which the models were trained on. tokenizers.js has since moved to the
-reference's σ ([tokenizers.js#56](https://github.com/huggingface/tokenizers.js/pull/56), merged
-2026-11-25, not yet released).
+reference's σ, in 0.3.0 ([tokenizers.js#56](https://github.com/huggingface/tokenizers.js/pull/56),
+released 2026-12-22).
 
 The experiment needs `pip install torch matplotlib pyarrow`. It takes about 15 minutes on a laptop CPU and
 writes [`effect/summary.md`](effect/summary.md) and the figure. The paired dataset,
