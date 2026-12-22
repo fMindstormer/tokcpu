@@ -478,21 +478,83 @@ def test_swift_causes():
     assert compat._cause("hindi", {"kind": "decode", "python": "हिदी", "js": "ह ##िद ##ी", "cause": "other"}, True, js) == "other"
 
 
+def test_compat_tokenizers1(tmp_path):
+    """`check --runtimes tokenizers1` runs tokenizers 1.x through fuzz/tokenizers1's bridge (skipped until its
+    environment is made). It gives 0.x's ids, on JavaScript's final sigma too; it decodes an added token that is
+    matched in normalized text as its normalized form; and it refuses a Split after ByteLevel: a load error,
+    and the bridge goes on."""
+    from tokenizers import AddedToken, models, normalizers, pre_tokenizers
+    from tokcpu import compat
+    if not compat.V1_PYTHON.exists():
+        pytest.skip(f"tokenizers 1.x has no environment ({compat.V1_BUILD})")
+    lower = Tokenizer(models.WordLevel({"[UNK]": 0, "the": 1, "dog": 2, "σοφοσ": 3, "σοφος": 4}, unk_token="[UNK]"))
+    lower.normalizer = normalizers.Lowercase()
+    lower.pre_tokenizer = pre_tokenizers.Whitespace()
+    lower.add_tokens([AddedToken("Hello", normalized=True)])
+    refused = Tokenizer(models.BPE({c: i for i, c in enumerate(pre_tokenizers.ByteLevel.alphabet())}, []))
+    refused.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.ByteLevel(), pre_tokenizers.Split("a", "isolated")])
+    for name, tok in (("lower", lower), ("refused", refused)):
+        (tmp_path / name).mkdir()
+        tok.save(str(tmp_path / name / "tokenizer.json"))
+        (tmp_path / name / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "PreTrainedTokenizerFast"}))
+    old = compat.TEXTS
+    compat.TEXTS = {"english": ("everyday", "The dog"), "greek": ("languages", "ΣΟΦΟΣ"), "added": ("everyday", "the hello")}
+    js = compat.Js(runtimes=("tokenizers1",))
+    try:
+        v = compat.versions(js)
+        first, bad = compat.check_dir(tmp_path / "lower", js), compat.check_dir(tmp_path / "refused", js)
+        again = compat.check_dir(tmp_path / "lower", js)
+    finally:
+        js.close()
+        compat.TEXTS = old
+    (rt,) = first["runtimes"]
+    assert rt.startswith("tokenizers@1.") and v["runtimes"] == [rt] and compat.short(rt) == "tokenizers_1"
+    assert first["references"] == {"tokenizers": "ok", "transformers": "ok"}
+    diffs = first["runtimes"][rt]["differences"]
+    assert set(diffs) == {"added"} and diffs["added"]["verdict"] == "both"
+    assert {k: diffs["added"][k] for k in ("kind", "python", "js", "cause")} == \
+        {"kind": "decode", "python": "the Hello", "js": "the hello", "cause": "added token normalized"}
+    assert "ByteLevel" in bad["runtimes"][rt]["load_error"]
+    assert again == first
+
+
+def test_tokenizers1_causes():
+    """tokenizers 1.x gets its own cause guesses and none of JavaScript's or Swift's, and a difference from the
+    raw 0.x library counts against it even where `transformers` covers it up."""
+    from tokcpu import compat
+    rt, js = "tokenizers@1.0.0", "@huggingface/tokenizers@0.2.0"
+    decoded = lambda ref, got: compat._cause("english", {"kind": "decode", "python": ref, "js": got}, True, rt)
+    assert decoded("Bonjour ", "Bonjour <unk>") == "<unk> not skipped"
+    assert decoded("Gr\ufffd\ufffde", "Grüße") == "added token's text kept"
+    assert decoded("a ÉTÉ b", "a ete b") == decoded("<s>a", "▁<s> a") == "added token normalized"
+    assert decoded("a b", "a c") == "other"
+    bom = {"kind": "encode", "at": 0, "python": ["\ufeff", "a"], "js": ["a"]}
+    assert compat._cause("byte-order-mark", bom, True, rt) == "other"
+    assert compat._cause("byte-order-mark", bom, True, js) == "whitespace (U+FEFF, U+0085)"
+    raw_only = {"verdict": "tokenizers", "against": ["tokenizers"]}
+    assert compat.counts(rt, raw_only) and not compat.counts(js, raw_only)
+    assert not compat.counts(rt, {"verdict": "transformers", "against": ["transformers"]})
+    assert compat.counts(js, {"verdict": "both", "against": ["tokenizers", "transformers"]})
+
+
 def test_runtimes_option(monkeypatch, tmp_path):
-    """`--runtimes` names the JavaScript runtimes one by one or as js, and swift; swift is skipped, with the
-    command that builds it, until its bridge is built. Package.resolved holds the version Package.swift pins."""
+    """`--runtimes` names the JavaScript runtimes one by one or as js, swift, and tokenizers1; the last two are
+    skipped, with the command that sets them up, until their bridge is built and their environment made.
+    Package.resolved holds the version Package.swift pins."""
     import re
     from tokcpu import compat
     assert compat.runtimes("js") == ("tj3", "tj4", "tokenizers")
     assert compat.runtimes("swift, tj4,js") == ("swift", "tj4", "tj3", "tokenizers")
     with pytest.raises(ValueError):
         compat.runtimes("python")
+    assert compat.runtimes("tokenizers1,js") == ("tokenizers1", "tj3", "tj4", "tokenizers")
     monkeypatch.setattr(compat, "SWIFT_BRIDGE", tmp_path / "not-built")
+    monkeypatch.setattr(compat, "V1_PYTHON", tmp_path / "not-made")
     said = []
-    assert compat.available(("tj3", "swift"), said.append) == ("tj3",)
-    assert compat.SWIFT_BUILD in said[0]
+    assert compat.available(("tj3", "swift", "tokenizers1"), said.append) == ("tj3",)
+    assert compat.SWIFT_BUILD in said[0] and compat.V1_BUILD in said[1]
     with pytest.raises(SystemExit):
-        compat.available(("swift",), said.append)
+        compat.available(("swift", "tokenizers1"), said.append)
     pin = re.search(r'swift-transformers", exact: "([^"]+)"', (compat.SWIFT / "Package.swift").read_text())
     assert compat.swift_version() == pin.group(1)
     assert compat.short(f"swift-transformers@{pin.group(1)}") == "swift_transformers"

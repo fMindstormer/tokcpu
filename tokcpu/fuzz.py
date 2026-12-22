@@ -23,6 +23,7 @@ documented behaviour, not from any library; tests check the models against the R
     tokenizers                       the Rust library, from Python
     transformers                     AutoTokenizer around it (its own added-token and decode handling)
     transformers.js, tokenizers.js   independent JavaScript implementations, through fuzz/runtimes.mjs
+    tokenizers 1.x                   the Rust library's rebuilt engine, through fuzz/tokenizers1/bridge.py
 
     python -m tokcpu fuzz --cases 200 --seed 1 [--node /path/to/node]
 """
@@ -38,6 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from .compat import V1, V1_PYTHON
 from .compile import spec as make_spec, save, tokenizer_spec
 from .machine import LEFT, RIGHT, Machine
 
@@ -380,6 +382,12 @@ class PyRuntimes:
             pass
         self.ticks = {}
 
+    def fresh(self, log: Path) -> PyRuntimes:
+        return PyRuntimes()
+
+    def close(self):
+        pass
+
     def load(self, d: Path) -> dict[str, str]:
         self.ticks, errors = {}, {}
         for name, make in self.makers.items():
@@ -411,11 +419,16 @@ class JsRuntimes:
     """fuzz/runtimes.mjs: transformers.js 3 and 4, and tokenizers.js."""
 
     def __init__(self, log: Path, node: str = "node"):
-        log.parent.mkdir(parents=True, exist_ok=True)
         self.node = node
-        self.p = subprocess.Popen([node, str(ROOT / "fuzz" / "runtimes.mjs")], cwd=ROOT / "fuzz", text=True,
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log.open("w"),
-                                  encoding="utf-8")
+        self.open(log, node, ROOT / "fuzz" / "runtimes.mjs")
+
+    def open(self, log: Path, *command):
+        log.parent.mkdir(parents=True, exist_ok=True)
+        self.p = subprocess.Popen([str(c) for c in command], cwd=ROOT / "fuzz", text=True, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=log.open("w"), encoding="utf-8")
+
+    def fresh(self, log: Path) -> JsRuntimes:
+        return JsRuntimes(log, self.node)
 
     def ask(self, **req) -> dict:
         self.p.stdin.write(json.dumps(req, ensure_ascii=False) + "\n")
@@ -437,6 +450,17 @@ class JsRuntimes:
     def close(self):
         self.p.stdin.close()
         self.p.wait()
+
+
+class V1Runtime(JsRuntimes):
+    """fuzz/tokenizers1/bridge.py: tokenizers 1.x, which cannot share an environment with 0.x."""
+
+    def __init__(self, log: Path):
+        self.node = "tokenizers 1.x"
+        self.open(log, V1_PYTHON, V1 / "bridge.py")
+
+    def fresh(self, log: Path) -> V1Runtime:
+        return V1Runtime(log)
 
 
 # ---- shrinking --------------------------------------------------------------------------------
@@ -484,8 +508,9 @@ def fuzz(cases: int, seed: int, out: Path, limit: int = 300, node: str = "node",
         shutil.rmtree(out)
     py = PyRuntimes()
     js = JsRuntimes(out / "node-stderr.log", node) if (ROOT / "fuzz" / "node_modules").exists() else None
+    v1 = V1Runtime(out / "tokenizers1-stderr.log") if V1_PYTHON.exists() else None
     jsv = js.ask(op="versions") if js else None
-    names = list(py.makers) + (jsv["runtimes"] if js else [])
+    names = list(py.makers) + (jsv["runtimes"] if js else []) + (v1.ask(op="versions")["runtimes"] if v1 else [])
     log(f"runtimes: {', '.join(names)}" + (f" (node {jsv['node']}, V8 {jsv['v8']})" if js else ""))
     findings: dict[tuple, Finding] = {}
     load_errors: dict[tuple, Finding] = {}
@@ -499,7 +524,7 @@ def fuzz(cases: int, seed: int, out: Path, limit: int = 300, node: str = "node",
             if d.exists():
                 shutil.rmtree(d)
             save(feat.spec, d)
-            for rt in filter(None, (py, js)):
+            for rt in filter(None, (py, js, v1)):
                 for name, err in rt.load(d).items():
                     f = Finding(name, feat.name, case, start, "", "", error=err)
                     key = f.signature()
@@ -518,7 +543,7 @@ def fuzz(cases: int, seed: int, out: Path, limit: int = 300, node: str = "node",
 
                     # A runtime can carry state from earlier tokenizers in the same process. Check the
                     # failing tick again in a fresh one; shrink there if it still fails, else keep the input.
-                    fresh_rt = JsRuntimes(out / "node-stderr-fresh.log", node) if rt is js else PyRuntimes()
+                    fresh_rt = rt.fresh(out / "stderr-fresh.log")
                     fresh_rt.load(d)
 
                     def wrong_fresh(x, name=name, rt=fresh_rt, feat=feat):
@@ -531,8 +556,7 @@ def fuzz(cases: int, seed: int, out: Path, limit: int = 300, node: str = "node",
                     fresh = wrong_fresh(x)
                     small = shrink(m, x, wrong_fresh) if fresh else x
                     got = (fresh_rt if fresh else rt).tick(name, small)
-                    if isinstance(fresh_rt, JsRuntimes):
-                        fresh_rt.close()
+                    fresh_rt.close()
                     f = Finding(name, feat.name, case, small, feat.expect(small), got.get("out", ""),
                                 got.get("error", ""), fresh=fresh)
                     key = f.signature()
@@ -549,8 +573,8 @@ def fuzz(cases: int, seed: int, out: Path, limit: int = 300, node: str = "node",
                         + ("" if fresh else " (only after earlier tokenizers in this process)"))
         if (case + 1) % 25 == 0:
             log(f"{case + 1} machines, {checked:,} runs, {ticks:,} ticks checked, {len(findings)} distinct disagreements")
-    if js:
-        js.close()
+    for rt in filter(None, (js, v1)):
+        rt.close()
     shutil.rmtree(out / "work", ignore_errors=True)
     return list(load_errors.values()) + list(findings.values())
 
