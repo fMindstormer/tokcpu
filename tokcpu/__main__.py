@@ -33,13 +33,14 @@ import time
 from pathlib import Path
 
 from . import bf, blocks, elementary, small
-from .compile import save
+from .compile import load, save
 
 ROOT = Path(__file__).resolve().parent.parent
 PAGE = ("brainfuck", "hello", "4-state-busy-beaver", "binary-counter")     # machines on the web page
 RUNTIMES = ("the runtimes to check, comma-separated: js (the default: tj3, tj4 and tokenizers, that is "
-            "transformers.js 3 and 4 and tokenizers.js) or any of those, and swift (swift-transformers, through "
-            "fuzz/swift's bridge, built with `swift build -c release --package-path fuzz/swift`)")
+            "transformers.js 3 and 4 and tokenizers.js) or any of those, swift (swift-transformers, through "
+            "fuzz/swift's bridge, built with `swift build -c release --package-path fuzz/swift`), and tokenizers1 "
+            "(tokenizers 1.x against 0.x, in an environment of its own under fuzz/tokenizers1)")
 
 
 def build(out: Path, web: bool = True) -> None:
@@ -120,7 +121,7 @@ def main(argv=None) -> int:
     f.add_argument("--limit", type=int, default=300, help="most ticks per machine")
     f.add_argument("--out", default=str(ROOT / "build" / "fuzz"))
     f.add_argument("--node", default="node", help="the node binary for the JavaScript runtimes")
-    c = sub.add_parser("check", help="compare a Hub model's tokenizer in Python and in JavaScript (or Swift)")
+    c = sub.add_parser("check", help="compare a Hub model's tokenizer in Python and in JavaScript (or Swift, or tokenizers 1.x)")
     c.add_argument("repos", nargs="+", help="Hub repos, or folders holding a tokenizer.json")
     c.add_argument("--node", default="node", help="the node binary for the JavaScript runtimes")
     c.add_argument("--runtimes", default="js", help=RUNTIMES)
@@ -157,10 +158,9 @@ def main(argv=None) -> int:
         hub(a.repo, Path(a.out), a.push)
         return 0
     if a.cmd == "ca":
-        from tokenizers import Tokenizer
         d = Path(a.tokenizer)
         t0 = time.time()
-        rows = elementary.run(Tokenizer.from_file(str(d / "tokenizer.json")), (d / "start.txt").read_text(), a.gens)
+        rows = elementary.run(load(d), (d / "start.txt").read_text(), a.gens)
         dt = time.time() - t0
         if a.png:
             elementary.png(rows, a.png, elementary.ether_windows() if a.shade else None)
@@ -244,8 +244,7 @@ def main(argv=None) -> int:
         tok = AutoTokenizer.from_pretrained(str(d))
         enc, dec = (lambda t: tok.encode(t)), (lambda ids: tok.decode(ids))
     else:
-        from tokenizers import Tokenizer
-        tok = Tokenizer.from_file(str(d / "tokenizer.json"))
+        tok = load(d)
         enc, dec = (lambda t: tok.encode(t).ids), tok.decode
 
     n, t0, prev, how = 0, time.time(), None, "stopped"

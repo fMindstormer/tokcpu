@@ -27,4 +27,7 @@ jobs:
         working-directory: tests
       - run: npm ci
         working-directory: fuzz
+      - name: tokenizers 1.x, in an environment of its own beside 0.x (it needs Python 3.11 or later)
+        if: matrix.python != '3.10'
+        run: python3 -m venv fuzz/tokenizers1/.venv && fuzz/tokenizers1/.venv/bin/pip install -r fuzz/tokenizers1/requirements.txt
       - run: python -m pytest tests -rs

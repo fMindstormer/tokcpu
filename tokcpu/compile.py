@@ -87,9 +87,11 @@ def save(m: Machine | dict, directory: str | Path, start: str | None = None) -> 
 
 
 def load(path: str | Path):
+    """The tokenizer at a path, ready to encode and decode: as loaded in tokenizers 0.x, compiled in 1.x."""
     from tokenizers import Tokenizer
     p = Path(path)
-    return Tokenizer.from_file(str(p / "tokenizer.json" if p.is_dir() else p))
+    tok = Tokenizer.from_file(str(p / "tokenizer.json" if p.is_dir() else p))
+    return tok.compile() if hasattr(tok, "compile") else tok
 
 
 def tick(tok, tape: str) -> str:

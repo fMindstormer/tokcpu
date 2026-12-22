@@ -19,12 +19,15 @@ models changed between them: .github/workflows/compat.yml runs both whenever a n
 
 `--runtimes` picks what is checked: the three JavaScript runtimes by default, and, with `swift`,
 swift-transformers (the Swift re-implementation MLX Swift uses), through a bridge in fuzz/swift that is
-built once with `swift build -c release --package-path fuzz/swift`. In results, a difference's "js" side
-is whichever runtime it was found in.
+built once with `swift build -c release --package-path fuzz/swift`. `tokenizers1` is Hugging Face's own
+tokenizers 1.x, which changed its API and rebuilt its engine, against the 0.x that `transformers` still
+pins; it runs in an environment of its own (fuzz/tokenizers1). In results, a difference's "js" side is
+whichever runtime it was found in.
 
     python -m tokcpu check openai/clip-vit-base-patch32 BAAI/bge-m3
     python -m tokcpu check path/to/a/folder/with/tokenizer.json
     python -m tokcpu check --runtimes js,swift google-bert/bert-base-uncased
+    python -m tokcpu check --runtimes tokenizers1 google-bert/bert-base-uncased
     python -m tokcpu compat --top 1000 --out build/compat/results.json
     python -m tokcpu report build/compat/results.json --previous old/results.json
 """
@@ -96,23 +99,30 @@ JS = ("tj3", "tj4", "tokenizers")   # fuzz/compat.mjs's runtimes, as `--runtimes
 SWIFT = ROOT / "fuzz" / "swift"     # the swift-transformers bridge's package
 SWIFT_BRIDGE = SWIFT / ".build" / "release" / "compat"
 SWIFT_BUILD = "swift build -c release --package-path fuzz/swift"
+V1 = ROOT / "fuzz" / "tokenizers1"  # tokenizers 1.x: the bridge, and the environment it runs in
+V1_PYTHON = V1 / ".venv" / "bin" / "python"
+V1_BUILD = "python3 -m venv fuzz/tokenizers1/.venv && fuzz/tokenizers1/.venv/bin/pip install -r fuzz/tokenizers1/requirements.txt"
 
 
 def runtimes(spec: str) -> tuple[str, ...]:
-    """`--runtimes`: comma-separated names from JS and "swift", or "js" for all of JS."""
+    """`--runtimes`: comma-separated names from JS, "swift" and "tokenizers1", or "js" for all of JS."""
     out = []
     for name in (n.strip() for n in spec.split(",")):
-        if name not in (*JS, "js", "swift"):
-            raise ValueError(f"unknown runtime {name!r}: choose from js, {', '.join(JS)}, swift")
+        if name not in (*JS, "js", "swift", "tokenizers1"):
+            raise ValueError(f"unknown runtime {name!r}: choose from js, {', '.join(JS)}, swift, tokenizers1")
         out += [n for n in (JS if name == "js" else (name,)) if n not in out]
     return tuple(out)
 
 
 def available(names: tuple[str, ...], log=print) -> tuple[str, ...]:
-    """The runtimes that can run here: swift-transformers only once its bridge is built."""
+    """The runtimes that can run here: swift-transformers only once its bridge is built, and tokenizers 1.x
+    only once its environment is made."""
     if "swift" in names and not SWIFT_BRIDGE.exists():
         log(f"swift-transformers: skipped, its bridge is not built; build it with `{SWIFT_BUILD}`")
         names = tuple(n for n in names if n != "swift")
+    if "tokenizers1" in names and not V1_PYTHON.exists():
+        log(f"tokenizers 1.x: skipped, it has no environment yet; make it with `{V1_BUILD}` (Python 3.11 or later)")
+        names = tuple(n for n in names if n != "tokenizers1")
     if not names:
         raise SystemExit("no runtime left to check")
     return names
@@ -126,11 +136,12 @@ def swift_version() -> str:
 
 class Js:
     """The runtimes under test, answering as one: fuzz/compat.mjs's JavaScript runtimes, one process each (on
-    Linux, two transformers.js versions' onnxruntime builds cannot share a process), and swift-transformers
-    when `runtimes` names "swift"."""
+    Linux, two transformers.js versions' onnxruntime builds cannot share a process), swift-transformers when
+    `runtimes` names "swift", and tokenizers 1.x when it names "tokenizers1"."""
 
     def __init__(self, node: str = "node", runtimes: tuple[str, ...] = JS):
-        self.parts = [Node(node, which) for which in JS if which in runtimes] + ([Swift()] if "swift" in runtimes else [])
+        self.parts = ([Node(node, which) for which in JS if which in runtimes]
+                      + ([Swift()] if "swift" in runtimes else []) + ([V1Bridge()] if "tokenizers1" in runtimes else []))
 
     def ask(self, **req):
         for p in self.parts:
@@ -156,9 +167,12 @@ class Node:
     """One fuzz/compat.mjs process."""
 
     def __init__(self, node: str, *runtimes: str):
-        self.err = tempfile.TemporaryFile()
-        self.p = subprocess.Popen([node, str(ROOT / "fuzz" / "compat.mjs"), *runtimes], cwd=ROOT / "fuzz", text=True,
-                                  encoding="utf-8", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+        self.open("fuzz/compat.mjs", node, ROOT / "fuzz" / "compat.mjs", *runtimes, cwd=ROOT / "fuzz")
+
+    def open(self, name: str, *command, cwd: Path | None = None):
+        self.what, self.err = name, tempfile.TemporaryFile()
+        self.p = subprocess.Popen([str(c) for c in command], cwd=cwd, text=True, encoding="utf-8",
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
 
     def send(self, req: dict):
         try:
@@ -172,7 +186,7 @@ class Node:
         if not line:
             self.p.wait(10)
             self.err.seek(0)
-            raise RuntimeError(f"fuzz/compat.mjs exited ({self.p.returncode}): {self.err.read().decode(errors='replace')[-2000:]}")
+            raise RuntimeError(f"{self.what} exited ({self.p.returncode}): {self.err.read().decode(errors='replace')[-2000:]}")
         return json.loads(line)
 
     def close(self):
@@ -182,6 +196,13 @@ class Node:
         except Exception:   # it died, or hangs
             self.p.kill()
         self.err.close()
+
+
+class V1Bridge(Node):
+    """fuzz/tokenizers1's bridge on tokenizers 1.x, answering as a fuzz/compat.mjs process does."""
+
+    def __init__(self, python: Path | None = None):
+        self.open("fuzz/tokenizers1/bridge.py", python or V1_PYTHON, V1 / "bridge.py")
 
 
 class Swift(Node):
@@ -198,9 +219,7 @@ class Swift(Node):
         self.start()
 
     def start(self):
-        self.err = tempfile.TemporaryFile()
-        self.p = subprocess.Popen([str(self.exe), self.name], text=True, encoding="utf-8",
-                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+        self.open("the swift-transformers bridge", self.exe, self.name)
 
     def send(self, req: dict):
         self.req = req
@@ -270,7 +289,9 @@ def cause(text_name: str, ref_tokens: list[str], js_tokens: list[str], at: int =
           ref_text: str | None = None, got_text: str | None = None) -> str:
     """A best guess at which known difference this is, from what the two sides produced (`at` is the
     first difference, as an index into both token lists; a decode difference gives the two texts instead).
-    swift-transformers' own rules come first, for it alone."""
+    swift-transformers' own rules come first, for it alone; tokenizers 1.x has only its own."""
+    if runtime.startswith("tokenizers@"):
+        return v1_cause(ref_text, got_text)
     if runtime.startswith("swift-transformers") and (c := swift_cause(text_name, ref_tokens, js_tokens, at, ref_text, got_text)):
         return c
     if any(t.startswith("<0x") for t in ref_tokens) and not any(t.startswith("<0x") for t in js_tokens):
@@ -312,11 +333,32 @@ def swift_cause(text_name: str, ref_tokens: list[str], got_tokens: list[str], at
     return None
 
 
+def v1_cause(ref_text: str | None, got_text: str | None) -> str:
+    """The known tokenizers 1.x differences from 0.23 that models on the Hub have, or "other". All are in
+    decoding (notes/tokenizers-1.0.md)."""
+    if ref_text is None:   # an encode
+        return "other"
+    if got_text.count("<unk>") > ref_text.count("<unk>"):   # the vocabulary lists it twice, one of them special
+        return "<unk> not skipped"
+    if "\ufffd" in ref_text and "\ufffd" not in got_text:    # 0.x reads an added token's é as a ByteLevel letter
+        return "added token's text kept"
+    # 0.23 skips a special token by its text, and so misses one that is matched in normalized text (Llama 2's <s>)
+    special = lambda t: len(re.findall(r"<[^<>\s]+>|\[[^\[\]\s]+\]", t))
+    return "special token skipped" if special(ref_text) > special(got_text) else "other"
+
+
 VERDICTS = {   # which references a difference is against -> what it says
     "both": "JavaScript differs from Python",
     "transformers": "the Python references disagree; JavaScript sides with tokenizers",
     "tokenizers": "the Python references disagree; JavaScript sides with transformers",
 }
+
+
+def counts(rt: str, diff: dict) -> bool:
+    """Does a difference count against a runtime? One against both references does, or against the only one
+    that loads the model. For tokenizers 1.x, so does one against the raw 0.x library alone: that is what
+    it replaces, whatever `transformers` adds on top."""
+    return diff["verdict"] == "both" or (rt.startswith("tokenizers@") and "tokenizers" in diff["against"])
 
 
 def references(d: Path) -> tuple[dict, object]:
@@ -483,13 +525,13 @@ def check(repos: list[str], node: str = "node", log=print, runtimes: tuple[str, 
                 log(f"  {rt}: cannot load it: {res['load_error']}")
                 continue
             diffs = res["differences"]
-            real = sum(d_["verdict"] == "both" for d_ in diffs.values())
+            real = sum(counts(rt, d_) for d_ in diffs.values())
             bad += bool(real)
             log(f"  {rt}: " + ("same on all texts" if not diffs else
                                f"differs from Python on {real} of {len(TEXTS)} texts"
                                + (f"; the references disagree on {len(diffs) - real} more" if len(diffs) > real else "")))
-            side = "swift" if rt.startswith("swift-transformers") else "js"
-            for name, d_ in sorted(diffs.items(), key=lambda x: x[1]["verdict"] != "both"):
+            side = "swift" if rt.startswith("swift-transformers") else "1.x" if rt.startswith("tokenizers@") else "js"
+            for name, d_ in sorted(diffs.items(), key=lambda x: not counts(rt, x[1])):
                 vs = "vs " + " and ".join(d_["against"])
                 if "error" in d_:
                     log(f"    {name:24s} {d_['kind']} error ({vs}): {d_['error'][:100]}")
@@ -662,6 +704,8 @@ def short(rt: str) -> str:
     name, version = rt.rsplit("@", 1)
     if name == "transformers.js":
         return f"tj{version.split('.')[0]}"
+    if name == "tokenizers":   # 1.x; the reference is not a runtime
+        return f"tokenizers_{version.split('.')[0]}"
     return {"@huggingface/tokenizers": "tokenizers_js", "llama.cpp": "llama_cpp",
             "swift-transformers": "swift_transformers"}.get(name, name)
 
@@ -674,7 +718,7 @@ def _cause(text_name: str, diff: dict, js: bool = True, runtime: str = "") -> st
             + ("" if "empty" not in diff["error"] else " of no ids")
     if diff["kind"] == "encode":   # again, so results saved by an older version get today's rules
         return cause(text_name, diff["python"], diff["js"], min(diff["at"], 2), runtime)
-    if runtime.startswith("swift-transformers"):
+    if runtime.startswith(("swift-transformers", "tokenizers@")):
         return cause(text_name, [], [], 0, runtime, diff["python"], diff["js"])
     return diff.get("cause") or "other"
 
@@ -713,7 +757,7 @@ def tables(data: dict) -> dict[str, list[dict]]:
                 causes.add("cannot load")
                 continue
             d = res.get("differences", {})
-            real = {k: v for k, v in d.items() if v["verdict"] == "both"}
+            real = {k: v for k, v in d.items() if (counts(rt, v) if js else v["verdict"] == "both")}
             row |= {col: "differs" if real else "same", f"{col}_texts": len(real), f"{col}_disputed": len(d) - len(real),
                     f"{col}_causes": sorted({_cause(k, v, js, rt) for k, v in real.items()})}
             causes |= {_cause(k, v, js, rt) for k, v in real.items()}
